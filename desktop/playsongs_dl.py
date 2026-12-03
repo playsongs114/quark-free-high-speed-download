@@ -456,17 +456,21 @@ class Tracker:
 class App:
     W, H = 760, 644
 
-    # 任务框几何
+    # 任务框几何。列表跑在独立子画布里，超出边界自动裁掉，滚动才能真按像素平滑
     BOX_TOP, BOX_BOT = 306, 630
-    LIST_TOP = 344
+    LIST_X, LIST_TOP = 52, 344
+    LIST_W, LIST_H = 652, 256        # 8 行 × 32
     ROW_H = 32
     VISIBLE = 8
+    SB_X, SB_W = 703, 6              # 右侧滚动条
+    SB_MIN = 22                      # 滑块最小高度
 
     def __init__(self, root: tk.Tk):
         self.root = root
         self.busy = False
         self.stop_flag = False
         self._drag = (0, 0)
+        self._cur = ""
         self.last_out = None
         self.tk_prog = Tracker()
 
@@ -487,6 +491,11 @@ class App:
         self.tasks = []
         self.task_off = 0
         self.task_rows = {}
+        # 平滑滚动：spx 是物理像素偏移，动画每帧向 spx_target 收拢
+        self.spx = 0.0
+        self.spx_target = 0.0
+        self._anim = None
+        self._sb_drag = None
 
         root.title("PLAYSONGS")
         root.configure(bg=C_BG)
@@ -546,8 +555,10 @@ class App:
         return pts
 
     def rrect(self, x1, y1, x2, y2, r, **kw):
-        return self.canvas.create_polygon(
-            self._rr_pts(P(x1), P(y1), P(x2), P(y2), P(r)), **kw)
+        return self._rr_on(self.canvas, x1, y1, x2, y2, r, **kw)
+
+    def _rr_on(self, cv, x1, y1, x2, y2, r, **kw):
+        return cv.create_polygon(self._rr_pts(P(x1), P(y1), P(x2), P(y2), P(r)), **kw)
 
     # ---------- 构建 ----------
     def _build(self):
@@ -605,7 +616,15 @@ class App:
                                        font=self.f_10, anchor="w", tags=("selall",))
         self.task_count_id = c.create_text(P(698), P(326), text="0/0", fill="#3F3F3F",
                                            font=self.f_10, anchor="e")
-        c.create_line(P(58), P(340), P(702), P(340), fill="#161616")
+        c.create_line(P(58), P(340), P(698), P(340), fill="#161616")
+
+        # 列表子画布：自带裁剪，滚动是整块平移，不是每行重画
+        self.list_cv = tk.Canvas(
+            c, width=P(self.LIST_W), height=P(self.LIST_H),
+            bg=C_PANEL, highlightthickness=0, bd=0, takefocus=0)
+        c.create_window(P(self.LIST_X), P(self.LIST_TOP),
+                        width=P(self.LIST_W), height=P(self.LIST_H),
+                        window=self.list_cv, anchor="nw")
 
         self.empty_id = c.create_text(
             P(380), P(482), text="粘贴分享链接后点击「预览」", fill="#333333",
@@ -635,7 +654,15 @@ class App:
 
         c.bind("<ButtonPress-1>", lambda ev: self._drag_start(ev))
         c.bind("<B1-Motion>", lambda ev: self._drag_move(ev))
+        c.bind("<ButtonRelease-1>", lambda ev: self._drag_end(ev))
         c.bind("<MouseWheel>", lambda ev: self._on_wheel(ev))
+
+        lc = self.list_cv
+        lc.bind("<ButtonPress-1>", lambda ev: self._list_click(ev))
+        lc.bind("<Motion>", lambda ev: self._list_motion(ev))
+        lc.bind("<MouseWheel>", lambda ev: self._on_wheel(ev, True))
+        lc.bind("<Button-4>", lambda ev: self._on_wheel(ev, True))
+        lc.bind("<Button-5>", lambda ev: self._on_wheel(ev, True))
 
         c.tag_bind("min", "<ButtonPress-1>", lambda ev: self._minimize())
         c.tag_bind("min", "<Enter>", lambda ev: c.itemconfig(self.min_txt, fill=C_WHITE))
@@ -683,38 +710,66 @@ class App:
         e.bind("<Return>", lambda ev: self._on_btn())
         e.bind("<KeyRelease>", self._on_typing)
         r.bind("<Escape>", lambda ev: r.destroy())
+        c.bind("<Motion>", self._on_motion)
+
+    def _on_motion(self, ev):
+        """主画布：在滚动条上给手型。"""
+        cur = "hand2" if (self.tasks and self._sb_hit(ev.x, ev.y)) else ""
+        if cur != self._cur:
+            self._cur = cur
+            self.canvas.configure(cursor=cur)
+
+    # ---------- 列表交互（子画布内，坐标是物理像素） ----------
+    def _list_motion(self, ev):
+        i = self._row_at(ev.y)
+        cur = ""
+        if self.tasks and i is not None:
+            t = self.tasks[i]
+            if t.get("kind") == "dir" and not self._in_box(ev.x):
+                cur = "hand2"
+        if cur != self._cur:
+            self._cur = cur
+            self.list_cv.configure(cursor=cur)
+
+    def _list_click(self, ev):
+        if self.phase != "ready" or not self.tasks:
+            return
+        i = self._row_at(ev.y)
+        if i is None:
+            return
+        t = self.tasks[i]
+        if t.get("kind") == "dir" and not self._in_box(ev.x):
+            self._expand(i)
+        else:
+            self._toggle(i)
 
     def _drag_start(self, ev):
-        # 点在任务行上 → 箭头切展开，其他位置切勾选；都不拖窗口
-        y = ev.y / SCALE
-        if self.tasks and self.phase == "ready" and self.BOX_TOP <= y <= self.BOX_BOT:
-            idx = self._row_at(y)
-            if idx is not None:
-                if self._arrow_hit(idx, ev.x / SCALE):
-                    self._expand(idx)
-                else:
-                    self._toggle(idx)
-                self._drag = None
-                return
+        # 滚动条：滑块拖动 / 空白轨道点一下直接跳到那
+        if self.tasks and self._sb_hit(ev.x, ev.y):
+            self._sb_drag = True
+            self._sb_to(ev.y)
+            self._drag = None
+            return
         self._drag = (ev.x_root, ev.y_root, self.root.winfo_x(), self.root.winfo_y())
 
-    def _row_at(self, y):
-        if y < self.LIST_TOP:
+    def _drag_end(self, _ev=None):
+        self._sb_drag = None
+        self._drag = (0, 0)
+
+    def _row_at(self, py):
+        """py = 子画布内的物理像素 y。"""
+        if not self.tasks or py < 0:
             return None
-        i = int((y - self.LIST_TOP) // self.ROW_H) + self.task_off
+        i = int((py + self.spx) // P(self.ROW_H))
         return i if 0 <= i < len(self.tasks) else None
 
     def _name_x(self, i):
-        """行 i 的名称起始横坐标（按层级缩进）。"""
-        return P(94) + self.tasks[i].get("depth", 0) * P(17)
+        """行 i 的名称起始横坐标（子画布内，按层级缩进）。"""
+        return P(42) + self.tasks[i].get("depth", 0) * P(17)
 
-    def _arrow_hit(self, i, x):
-        """点的是目录行的箭头区域吗。"""
-        t = self.tasks[i]
-        if t.get("kind") != "dir":
-            return False
-        nx = self._name_x(i)
-        return (nx - P(18)) <= x <= (nx - P(2))
+    def _in_box(self, x):
+        """点在勾选框上了吗（子画布坐标，含一圈容错留白）。"""
+        return P(-2) <= x <= P(38)
 
     def _expand(self, i):
         t = self.tasks[i]
@@ -790,20 +845,112 @@ class App:
             self._update_count()
 
     def _drag_move(self, ev):
+        if self._sb_drag:
+            self._sb_to(ev.y)
+            return
         if self._drag:
             x0, y0, wx, wy = self._drag
             self.root.geometry(f"+{wx + ev.x_root - x0}+{wy + ev.y_root - y0}")
 
-    def _on_wheel(self, ev):
+    # ---------- 滚动 ----------
+    def _max_px(self):
+        content = P(len(self.tasks) * self.ROW_H) if self.tasks else 0
+        return max(0.0, float(content - P(self.LIST_H)))
+
+    def _sb_hit(self, x, y):
+        return (self._max_px() > 0
+                and P(self.SB_X - 5) <= x <= P(self.SB_X + self.SB_W + 6)
+                and P(self.LIST_TOP) - P(4) <= y <= P(self.LIST_TOP + self.LIST_H))
+
+    def _sb_to(self, y):
+        """把鼠标位置换算成滚动位置（拖动滑块 / 点轨道）。"""
+        rel = (y - P(self.LIST_TOP)) / float(P(self.LIST_H))
+        self._jump(max(0.0, min(1.0, rel)) * self._max_px(), animate=False)
+
+    def _kill_anim(self):
+        if self._anim is not None:
+            try:
+                self.root.after_cancel(self._anim)
+            except Exception:
+                pass
+            self._anim = None
+
+    def _jump(self, px, animate=True):
+        self.spx_target = max(0.0, min(float(px), self._max_px()))
+        if not animate:
+            self.spx = self.spx_target
+            self._kill_anim()
+            self._apply_view()
+            return
+        if self._anim is None:
+            self._tick()
+
+    def _smooth_to(self, px):
+        self._jump(px, True)
+
+    def _tick(self):
+        """一帧缓动：越接近目标步长越小，停下前不会跳。"""
+        self._anim = None
+        d = self.spx_target - self.spx
+        if abs(d) <= 0.5:
+            self.spx = self.spx_target
+            self._apply_view()
+            return
+        self.spx += d * 0.34
+        self._apply_view()
+        self._anim = self.root.after(14, self._tick)
+
+    def _apply_view(self):
+        content = max(P(len(self.tasks) * self.ROW_H), 1)
+        self.task_off = int(self.spx // P(self.ROW_H))
+        self.list_cv.yview_moveto(self.spx / content)
+        self._draw_scrollbar()
+
+    def _ensure_visible(self, i):
+        """下载推进到第 i 行，视口软跟随，不做硬跳。"""
+        top = P(i * self.ROW_H)
+        bot = top + P(self.ROW_H)
+        view = P(self.LIST_H)
+        tgt = self.spx_target
+        if top < tgt:
+            tgt = top
+        elif bot > tgt + view:
+            tgt = bot - view
+        if abs(tgt - self.spx_target) > 0.5:
+            self._smooth_to(tgt)
+
+    def _draw_scrollbar(self):
+        c = self.canvas
+        c.delete("sb")
+        mx = self._max_px()
+        if mx <= 0:
+            return
+        x1, x2 = self.SB_X, self.SB_X + self.SB_W
+        y1, y2 = self.LIST_TOP, self.LIST_TOP + self.LIST_H
+        self._rr_on(c, x1, y1 + 2, x2, y2 - 2, self.SB_W / 2,
+                    fill="#1B1B1B", outline="", tags=("sb",))
+        track = P(self.LIST_H)
+        content = P(len(self.tasks) * self.ROW_H)
+        bh = max(int(track * float(P(self.LIST_H)) / content), P(self.SB_MIN))
+        bh = min(bh, track)
+        by = P(y1) + int((track - bh) * (self.spx / mx))
+        col = "#7A7A7A" if self._sb_drag else "#4C4C4C"
+        self._rr_on(c, x1, by / float(SCALE), x2, (by + bh) / float(SCALE),
+                    self.SB_W / 2, fill=col, outline="", tags=("sb",))
+
+    def _on_wheel(self, ev, force=False):
         if not self.tasks:
             return
-        y = ev.y / SCALE
-        if not (self.BOX_TOP <= y <= self.BOX_BOT):
-            return
-        step = -1 if ev.delta > 0 else 1
-        mx = max(0, len(self.tasks) - self.VISIBLE)
-        self.task_off = max(0, min(self.task_off + step, mx))
-        self._draw_tasks()
+        if not force:
+            if not (self.BOX_TOP <= ev.y / SCALE <= self.BOX_BOT):
+                return
+        d = getattr(ev, "delta", 0)
+        if d:
+            notches = d / 120.0
+        else:
+            notches = 1.0 if getattr(ev, "num", 0) == 4 else -1.0
+        self._smooth_to(self.spx_target - notches * P(self.ROW_H) * 1.6)
+        return "break"
 
     # ---------- 窗口控制 / 微信 ----------
     def _minimize(self):
@@ -929,56 +1076,67 @@ class App:
 
     # ---------- 任务框 ----------
     def _draw_tasks(self):
-        c = self.canvas
-        c.delete("tk")
+        cv = self.list_cv
+        cv.delete("all")
         self.task_rows = {}
         if not self.tasks:
-            c.itemconfig(self.empty_id, state="normal")
+            self.canvas.itemconfig(self.empty_id, state="normal")
+            self.canvas.delete("sb")
+            self._kill_anim()
+            self.spx = self.spx_target = 0.0
+            self.task_off = 0
             return
-        c.itemconfig(self.empty_id, state="hidden")
+        self.canvas.itemconfig(self.empty_id, state="hidden")
 
-        end = min(len(self.tasks), self.task_off + self.VISIBLE)
-        for i in range(self.task_off, end):
+        content = P(len(self.tasks) * self.ROW_H)
+        cv.configure(scrollregion=(0, 0, P(self.LIST_W), content))
+
+        # 只画视口附近的行，几百行也照样顺；范围取当前与目标的并集，动画途中不留空
+        a = min(self.spx, self.spx_target)
+        b = max(self.spx, self.spx_target)
+        first = max(0, int(a // P(self.ROW_H)) - 1)
+        last = min(len(self.tasks), int(b // P(self.ROW_H)) + self.VISIBLE + 2)
+        for i in range(first, last):
             t = self.tasks[i]
-            top = P(self.LIST_TOP) + (i - self.task_off) * P(self.ROW_H)
+            top = P(i * self.ROW_H)
             cy = top + P(16)
             node = t.get("node")
             is_dir = t.get("kind") == "dir"
             depth = t.get("depth", 0)
 
             # 勾选框（目录可半选）
-            bx, bs = P(58), P(15)
+            bx, bs = P(6), P(15)
             half = bs // 2
             on = bool(node) and self._is_on(node)
             half_on = bool(node) and self._is_half(node)
-            c.create_rectangle(
+            cv.create_rectangle(
                 bx, cy - half, bx + bs, cy + half,
                 fill=C_WHITE if on else C_PANEL,
                 outline=C_WHITE if (on or half_on) else "#3C3C3C",
-                width=max(P(1), 1), tags=("tk",))
+                width=max(P(1), 1))
             if on:
-                c.create_line(
+                cv.create_line(
                     bx + P(3.5), cy, bx + P(6), cy + P(3.2), bx + bs - P(3), cy - P(3.4),
                     fill="#0A0A0A", width=max(P(2), 1),
-                    capstyle="round", joinstyle="round", tags=("tk",))
+                    capstyle="round", joinstyle="round")
             elif half_on:
-                c.create_line(
+                cv.create_line(
                     bx + P(3.5), cy, bx + bs - P(3.5), cy,
                     fill="#0A0A0A", width=max(P(2), 1),
-                    capstyle="round", tags=("tk",))
+                    capstyle="round")
 
             nx = self._name_x(i)
-            # 目录箭头：▸ 折叠 / ▾ 展开
+            # 目录三角：整行都能点，三角只是提示 ▸ 折叠 / ▾ 展开
             if is_dir:
-                ax = nx - P(12)
+                ax = nx - P(15)
                 if node and node.get("expanded"):
-                    c.create_polygon(ax - P(1), cy - P(3), ax + P(9), cy - P(3),
-                                     ax + P(4), cy + P(3),
-                                     fill="#8A8A8A", outline="", tags=("tk",))
+                    cv.create_polygon(ax - P(1), cy - P(4), ax + P(12), cy - P(4),
+                                      ax + P(5), cy + P(4),
+                                      fill="#9A9A9A", outline="")
                 else:
-                    c.create_polygon(ax, cy - P(4), ax + P(7), cy,
-                                     ax, cy + P(4),
-                                     fill="#8A8A8A", outline="", tags=("tk",))
+                    cv.create_polygon(ax, cy - P(6), ax + P(9), cy,
+                                      ax, cy + P(6),
+                                      fill="#9A9A9A", outline="")
 
             st = t["status"]
             name_col = {"run": C_WHITE, "done": "#C9C9C9", "fail": "#B06A6A",
@@ -988,28 +1146,30 @@ class App:
             label = (t["name"] + "/") if is_dir else t["name"]
             if is_dir:
                 name_col = {"run": C_WHITE, "done": "#C9C9C9"}.get(st, name_col)
-            label_fit = self._fitf_tail(self.f_11, label, P(368) - depth * P(17))
-            c.create_text(nx + P(2), cy, text=label_fit,
-                          fill=name_col, font=self.f_11, anchor="w", tags=("tk",))
+            label_fit = self._fitf_tail(self.f_11, label, P(340) - depth * P(17))
+            cv.create_text(nx + P(2), cy, text=label_fit,
+                           fill=name_col, font=self.f_11, anchor="w")
 
             suffix = f"{t['count']} 个文件" if is_dir else human_size(t["size"])
             sx = nx + P(2) + self.f_11.measure(label_fit) + P(9)
-            c.create_text(sx, cy, text=f"· {suffix}", fill="#464646",
-                          font=self.f_10, anchor="w", tags=("tk",))
+            cv.create_text(sx, cy, text=f"· {suffix}", fill="#464646",
+                           font=self.f_10, anchor="w")
 
             txt, col = self._status_text(t, i)
-            st_id = c.create_text(P(700), cy, text=self._fitf(self.f_10, txt, P(150)),
-                                  fill=col, font=self.f_10, anchor="e", tags=("tk",))
+            st_id = cv.create_text(P(640), cy, text=self._fitf(self.f_10, txt, P(150)),
+                                   fill=col, font=self.f_10, anchor="e")
 
             line_id = None
             if st == "run":
                 x0 = nx + P(2)
-                w = int((P(700) - x0) * t["prog"])
-                line_id = c.create_rectangle(
+                w = int((P(640) - x0) * t["prog"])
+                line_id = cv.create_rectangle(
                     x0, top + P(30), x0 + max(w, 1), top + P(31),
-                    fill="#3E3E3E", outline="", tags=("tk",))
+                    fill="#3E3E3E", outline="")
 
             self.task_rows[i] = {"status": st_id, "line": line_id}
+
+        self._apply_view()
 
     def _status_text(self, t, row=None):
         st = t["status"]
@@ -1035,22 +1195,22 @@ class App:
         t = self.tasks[i]
         row = self.task_rows[i]
         txt, col = self._status_text(t, i)
-        self.canvas.itemconfig(row["status"],
-                               text=self._fitf(self.f_10, txt, P(150)), fill=col)
+        self.list_cv.itemconfig(row["status"],
+                                text=self._fitf(self.f_10, txt, P(150)), fill=col)
 
-        top = P(self.LIST_TOP) + (i - self.task_off) * P(self.ROW_H)
+        top = P(i * self.ROW_H)
         x0 = self._name_x(i) + P(2)
         if t["status"] == "run":
-            w = int((P(700) - x0) * t["prog"])
+            w = int((P(640) - x0) * t["prog"])
             if row["line"] is None:
-                row["line"] = self.canvas.create_rectangle(
+                row["line"] = self.list_cv.create_rectangle(
                     x0, top + P(30), x0 + max(w, 1), top + P(31),
-                    fill="#3E3E3E", outline="", tags=("tk",))
+                    fill="#3E3E3E", outline="")
             else:
-                self.canvas.coords(row["line"], x0, top + P(30),
-                                   x0 + max(w, 1), top + P(31))
+                self.list_cv.coords(row["line"], x0, top + P(30),
+                                    x0 + max(w, 1), top + P(31))
         elif row["line"] is not None:
-            self.canvas.delete(row["line"])
+            self.list_cv.delete(row["line"])
             row["line"] = None
 
     def _init_tasks(self, roots):
@@ -1058,7 +1218,8 @@ class App:
         self.expanded = set()                          # 全部折叠，只看根层
         self.selected = set()                          # 默认一个都不勾
         self.node_state.clear()
-        self.task_off = 0
+        self._kill_anim()
+        self.spx = self.spx_target = 0.0
         self._flatten_rows()
 
     def _flatten(self):
@@ -1088,15 +1249,18 @@ class App:
                 "status": st, "prog": prog,
             })
         # 展开 / 收起后视口不要跑到空行上
-        maxoff = max(0, len(self.tasks) - self.VISIBLE)
-        self.task_off = max(0, min(self.task_off, maxoff))
+        self._kill_anim()
+        mx = self._max_px()
+        self.spx = min(self.spx, mx)
+        self.spx_target = min(self.spx_target, mx)
         self._draw_tasks()
         self._update_count()
 
     def _collapse_all(self):
         """下载开始前全部收起：进度统一汇总到根层节点行。"""
         self.expanded = set()
-        self.task_off = 0
+        self._kill_anim()
+        self.spx = self.spx_target = 0.0
         self._flatten_rows()
 
     def _set_task(self, i, status, prog=None, scroll=True):
@@ -1107,12 +1271,12 @@ class App:
         if prog is not None:
             t["prog"] = max(0.0, min(1.0, prog))
         self.node_state[t["path"]] = [t["status"], t["prog"]]
-        if scroll and i < self.task_off:
-            self.task_off = i
-            self._draw_tasks()
-        elif scroll and i >= self.task_off + self.VISIBLE:
-            self.task_off = i - self.VISIBLE + 1
-            self._draw_tasks()
+        if scroll:
+            self._ensure_visible(i)
+            if i in self.task_rows:
+                self._refresh_task(i)
+            else:
+                self._draw_tasks()
         elif i in self.task_rows:
             self._refresh_task(i)
         self._update_count()

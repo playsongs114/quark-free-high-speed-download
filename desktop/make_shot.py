@@ -45,6 +45,7 @@ ent = [
 ]
 ent += [de(f"修图预设包/preset_{i:02d}.xmp", 1_000_000) for i in range(1, 25)]
 ent.append(de("拍摄说明.pdf", 52_000_000))
+ent.append(de("工程文件.zip", 88_000_000))
 
 app.entry.delete(0, "end")
 app.entry.insert(0, "https://pan.quark.cn/s/b4f2c37ba597")

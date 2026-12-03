@@ -15,3 +15,7 @@ dist/
 build/
 *.spec
 *.log
+
+# 成品 exe 只放桌面，仓库不跟踪
+/PLAYSONGS.exe
+app_icon.png
