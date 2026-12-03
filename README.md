@@ -28,6 +28,8 @@
 
 ## 桌面版 · 双击就用
 
+![PLAYSONGS 界面](desktop/screenshots/main.png)
+
 下载地址：**[Releases → PLAYSONGS.exe](https://github.com/playsongs114/quark-free-high-speed-download/releases/latest)**
 
 单文件 `28 MB`，不依赖 Python，不写注册表，删掉 exe 就是彻底卸载。
