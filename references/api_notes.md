@@ -14,6 +14,17 @@
 
 结论：`rich_text/preview` 是游客可用的直链签发接口，对普通文件（exe/zip/rar/pdf 等）同样有效，返回公开 CDN 文件地址。
 
+### ⚠️ 关键踩坑：`file/share/download` 有 10MB 硬限，别走错接口
+
+H5 页面游客点击下载走的 `POST /1/clouddrive/file/share/download` 有两个硬性限制：
+
+- 未登录态对大文件返回 `401 account null`；带游客 cookie 后变成 `23018 download file size limit`。
+- 直链域名是 `dl-guest-sz-u.drive.quark.cn`，响应带 `range_size: 10485760`（10MB），**只放行文件前 10MB**。
+
+实测：`cc9d74ba993043bfad62f0bff071aca3`（19.8MB exe）走 `file/share/download` 必然 23018；换 `rich_text/preview` 后签发 `dl-c-*.drive.quark.cn` 直链，CDN 返回 `206 Partial Content` + `Content-Range: bytes 0-1023/20709376`，**完整文件可下，无 10MB 限制**。
+
+因此本工具主通道固定为 `rich_text/preview`，`file/share/download` 不作为回退。
+
 ## 统一请求头
 
 API 阶段（token / detail / preview）：
