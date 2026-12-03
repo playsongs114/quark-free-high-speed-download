@@ -109,6 +109,9 @@ C_EDGE     = "#1D1D1D"
 
 PLACEHOLDER = "粘贴夸克分享链接"
 REPO_URL = "https://github.com/playsongs114/quark-free-high-speed-download"
+
+# 并发下载：勾几个就同时下几个（16 只是防极端情况的硬顶，正常用不到）
+MAX_PARALLEL = 16
 WECHAT = "ReLyfe1136"
 
 # ---------------------------------------------------------------- 高 DPI
@@ -255,82 +258,146 @@ def stream_download(url: str, dest: str, expect_size: int,
     return False
 
 
+# ---------------------------------------------------------------- 目录聚合
+
+def build_nodes(entries):
+    """把 walk() 的扁平列表折叠成顶层节点。
+
+    分享根目录下有几个条目就显示几行：目录合成一行（带文件数与总大小），
+    散落在根目录的文件各占一行。子目录里的文件不单独铺开。
+    """
+    nodes = []
+    for e in entries:
+        if "/" in e["path"]:            # 不是顶层条目，归到它所属的目录节点
+            continue
+        if e["is_dir"]:
+            pfx = e["path"] + "/"
+            sub = [x for x in entries
+                   if (not x["is_dir"]) and x["path"].startswith(pfx)]
+            nodes.append({
+                "kind": "dir",
+                "name": e["name"],
+                "path": e["path"],
+                "size": sum(int(x["size"] or 0) for x in sub),
+                "count": len(sub),
+                "files": sub,
+            })
+        else:
+            nodes.append({
+                "kind": "file",
+                "name": e["name"],
+                "path": e["path"],
+                "size": int(e["size"] or 0),
+                "count": 1,
+                "files": [e],
+            })
+    return nodes
+
+
 # ---------------------------------------------------------------- 进度统计
 
 class Tracker:
+    """并发安全的进度统计：一个节点（目录或单文件）占一行，多文件写入累加到所属行。"""
+
     WINDOW = 4.0
 
     def __init__(self):
         self.total = 0
-        self.base = 0
-        self.cur_done = 0
-        self.cur_size = 0
-        self.index = 0
-        self.row = 0
         self.count = 0
         self.ok = 0
         self.fail = 0
-        self.filename = ""
+        self.active = 0
+        self.progress = {}        # row -> [done, size, name]
+        self.running = {}         # row -> name（当前在下的）
+        self._lock = threading.RLock()
         self._samples = []
         self._last_speed = 0.0
 
-    def reset(self, total_files):
-        self.total = self.base = self.cur_done = self.cur_size = 0
-        self.index = 0
-        self.count = total_files
-        self.ok = self.fail = 0
-        self.filename = ""
-        self._samples.clear()
-        self._last_speed = 0.0
+    def reset(self, total_items):
+        with self._lock:
+            self.total = 0
+            self.count = total_items
+            self.ok = self.fail = 0
+            self.active = 0
+            self.progress.clear()
+            self.running.clear()
+            self._samples.clear()
+            self._last_speed = 0.0
 
     def set_total(self, total_bytes):
-        self.total = max(int(total_bytes or 0), 1)
+        with self._lock:
+            self.total = max(int(total_bytes or 0), 1)
 
-    def begin_file(self, index, name, size, row=None):
-        self.index = index
-        self.row = (index - 1) if row is None else row
-        self.filename = name
-        self.cur_size = int(size or 0)
-        self.cur_done = 0
+    def begin_node(self, row, name, size):
+        with self._lock:
+            self.progress[row] = [0, int(size or 0), name]
+            self.running[row] = name
+            self.active = len(self.running)
 
-    def update_current(self, done):
-        self.cur_done = int(done)
-        now = time.time()
-        pos = self.base + self.cur_done
-        self._samples.append((now, pos))
-        while len(self._samples) > 2 and now - self._samples[0][0] > self.WINDOW:
-            self._samples.pop(0)
-        if len(self._samples) >= 2:
-            t0, b0 = self._samples[0]
-            dt = now - t0
-            if dt > 0.3:
-                self._last_speed = max((pos - b0) / dt, 0.0)
+    def add_bytes(self, row, n):
+        """某行又下到了 n 个字节（可能来自它下面并发的多个文件）。"""
+        n = int(n)
+        if n <= 0:
+            return
+        with self._lock:
+            rec = self.progress.get(row)
+            if rec:
+                cap = rec[1] if rec[1] > 0 else rec[0] + n
+                rec[0] = min(rec[0] + n, cap)
+            pos = self._done_locked()
+            now = time.time()
+            self._samples.append((now, pos))
+            while len(self._samples) > 2 and now - self._samples[0][0] > self.WINDOW:
+                self._samples.pop(0)
+            if len(self._samples) >= 2:
+                t0, b0 = self._samples[0]
+                dt = now - t0
+                if dt > 0.3:
+                    self._last_speed = max((pos - b0) / dt, 0.0)
 
-    def finish_file(self, size, success):
-        self.base += int(size or 0)
-        self.cur_done = 0
-        if success:
-            self.ok += 1
-        else:
-            self.fail += 1
-        self._samples.clear()
-        self._last_speed = 0.0
+    def finish_node(self, row, success):
+        with self._lock:
+            self.running.pop(row, None)
+            self.active = len(self.running)
+            if success:
+                self.ok += 1
+            else:
+                self.fail += 1
+
+    def _done_locked(self):
+        n = 0
+        for done, size, _name in self.progress.values():
+            n += done if not size else min(done, size)
+        return n
+
+    def names(self, limit=2):
+        with self._lock:
+            vs = list(self.running.values())
+        return vs[:limit], len(vs)
 
     @property
     def done_bytes(self):
-        return self.base + self.cur_done
+        with self._lock:
+            return self._done_locked()
 
     @property
     def frac(self):
-        return min(self.done_bytes / self.total, 1.0) if self.total else 0.0
+        with self._lock:
+            if not self.total:
+                return 0.0
+            return min(self._done_locked() / self.total, 1.0)
 
     @property
     def speed(self):
-        return self._last_speed
+        with self._lock:
+            return self._last_speed
 
     @property
     def eta(self):
-        return max(self.total - self.done_bytes, 0) / self._last_speed if self._last_speed > 1024 else 0
+        with self._lock:
+            if self._last_speed <= 1024:
+                return 0
+            return max(self.total - self._done_locked(), 0) / self._last_speed
 
 
 # ---------------------------------------------------------------- 主界面
@@ -591,10 +658,11 @@ class App:
     def _toggle_all(self):
         if not self.tasks:
             return
-        if len(self.selected) == len(self.tasks):
+        usable = {i for i, t in enumerate(self.tasks) if t.get("files")}
+        if usable and usable <= self.selected:
             self.selected.clear()
         else:
-            self.selected = set(range(len(self.tasks)))
+            self.selected = set(usable)
         self._draw_tasks()
         self._update_count()
 
@@ -786,10 +854,16 @@ class App:
             name_col = {"run": C_WHITE, "done": "#C9C9C9", "fail": "#B06A6A",
                         "skip": "#8A8A8A", "skipsel": "#4A4A4A",
                         "wait": "#6A6A6A"}.get(st, "#8A8A8A")
-            c.create_text(P(94), cy, text=self._fitf_tail(self.f_11, t["name"], P(430)),
+
+            is_dir = t.get("kind") == "dir"
+            label = (t["name"] + "/") if is_dir else t["name"]
+            if is_dir:
+                name_col = {"run": C_WHITE, "done": "#C9C9C9"}.get(st, name_col)
+            c.create_text(P(94), cy, text=self._fitf_tail(self.f_11, label, P(400)),
                           fill=name_col, font=self.f_11, anchor="w", tags=("tk",))
 
-            c.create_text(P(646), cy, text=human_size(t["size"]), fill="#464646",
+            right = f"{t['count']} 个文件" if is_dir else human_size(t["size"])
+            c.create_text(P(646), cy, text=right, fill="#464646",
                           font=self.f_10, anchor="e", tags=("tk",))
 
             txt, col = self._status_text(t)
@@ -842,11 +916,13 @@ class App:
             self.canvas.delete(row["line"])
             row["line"] = None
 
-    def _init_tasks(self, files):
-        self.tasks = [{"name": e.get("path") or e["name"], "size": int(e["size"] or 0),
-                       "status": "wait", "prog": 0.0} for e in files]
+    def _init_tasks(self, nodes):
+        self.tasks = [{"name": n["name"], "size": int(n["size"] or 0),
+                       "kind": n.get("kind", "file"), "count": n.get("count", 1),
+                       "files": n.get("files", []),
+                       "status": "wait", "prog": 0.0} for n in nodes]
         self.task_off = 0
-        self.selected = set(range(len(self.tasks)))    # 默认全选
+        self.selected = set()                          # 默认一个都不勾
         self._draw_tasks()
         self._update_count()
 
@@ -947,29 +1023,31 @@ class App:
             title = (qs.title or qs.pwd_id or "share").strip()
             self.ui(self.set_stat, f"列出目录 · {title}", C_DIM)
 
-            files = [e for e in qs.tree() if not e["is_dir"]]
-            if not files:
+            entries = qs.tree()
+            nodes = build_nodes(entries)
+            if not nodes:
                 self.ui(self.set_stat, "分享内没有可下载的文件", C_ERR)
                 self.ui(self._set_phase, "idle")
                 return
 
+            files = [e for e in entries if not e["is_dir"]]
             total = sum(int(e["size"] or 0) for e in files)
             self.qs = qs
             self.share_title = title
             self.files = files
-            self.ui(self._init_tasks, files)          # 默认全选
+            self.ui(self._init_tasks, nodes)          # 默认一个都不勾
             self.ui(self.set_stat,
-                    f"{len(files)} 个文件 · 共 {human_size(total)} · 勾选后点下载", C_OK)
+                    f"{len(nodes)} 项 · {len(files)} 个文件 · 共 {human_size(total)} · 勾选后点下载",
+                    C_OK)
             self.ui(self._set_phase, "ready")
         except Exception as ex:
             self.ui(self.set_stat, f"解析失败：{str(ex)[:44]}", C_ERR)
             self.ui(self._set_phase, "idle")
 
     def _download_worker(self):
-        """阶段二：只下载勾选的条目。"""
+        """阶段二：把勾选的每个节点（目录 / 单文件）展开成文件，全部并发下载。"""
         t = self.tk_prog
         qs = self.qs
-        files = self.files
         sel = set(self.selected)
         title = getattr(self, "share_title", "") or "share"
         out_dir = self.out_dir
@@ -981,47 +1059,78 @@ class App:
                 self.ui(self._set_phase, "idle")
                 return
 
-            picked = [(i, e) for i, e in enumerate(files) if i in sel]
+            picked = [(i, tt) for i, tt in enumerate(self.tasks)
+                      if i in sel and tt.get("files")]
             if not picked:
-                self.ui(self.set_stat, "请先勾选要下载的文件", C_ERR)
+                self.ui(self.set_stat, "请先勾选要下载的项目", C_ERR)
                 self.ui(self._set_phase, "ready")
                 return
 
-            total_size = sum(int(e["size"] or 0) for _i, e in picked)
-            t.set_total(total_size)
+            total_size = sum(int(tt["size"] or 0) for _i, tt in picked)
             t.reset(len(picked))
-            n = len(picked)
+            t.set_total(total_size)      # 必须在 reset 之后：reset 会清零总量
 
             # 未勾选的直接标灰，不参与统计
-            for i in range(len(files)):
+            for i in range(len(self.tasks)):
                 if i not in sel:
                     self.ui(self._set_task, i, "skipsel", 0.0, False)
 
             os.makedirs(out_root, exist_ok=True)
             done_map = {}
+            map_lock = threading.Lock()
+            api_lock = threading.Lock()      # QuarkShare 非线程安全，取直链串行化
 
-            for k, (row, e) in enumerate(picked, 1):
+            # 每个节点还剩几个文件没跑完
+            left = {row: len(tt["files"]) for row, tt in picked}
+            nfail = {row: 0 for row, _tt in picked}
+
+            # 节点注册：一个目录 / 一个文件 占一行
+            for row, tt in picked:
+                label = (tt["name"] + "/") if tt.get("kind") == "dir" else tt["name"]
+                t.begin_node(row, label, tt["size"])
+                self.ui(self._set_task, row, "run", 0.0, False)
+            self.ui(self._render)
+
+            def node_file_done(row, success):
+                """某个文件结束，收拢到它所属节点；节点下全部结束才定状态。"""
+                with map_lock:
+                    left[row] -= 1
+                    if not success:
+                        nfail[row] += 1
+                    last = left[row] <= 0
+                    fails = nfail[row]
+                if last:
+                    t.finish_node(row, fails == 0)
+                    self.ui(self._set_task, row,
+                            "done" if fails == 0 else "fail",
+                            1.0 if fails == 0 else 0.0, False)
+                    self.ui(self._render)
+
+            def one(row, e):
+                """单个文件的完整处理链：跳过判定 → 副本复用 → 取直链 → 下载。"""
                 if self.stop_flag:
-                    break
-
+                    node_file_done(row, False)
+                    return
                 name = e["name"]
                 size = int(e["size"] or 0)
                 dest = os.path.join(out_root, *[safe_name(p) for p in e["path"].split("/")])
 
-                t.begin_file(k, name, size, row=row)
-                self.ui(self._set_task, row, "run", 0.0)
-
                 # 1) 已存在且大小一致
-                if os.path.exists(dest) and os.path.getsize(dest) == size:
-                    t.finish_file(size, True)
-                    done_map[e["fid"]] = dest
-                    self.ui(self._set_task, row, "skip", 1.0)
-                    self.ui(self._render)
-                    continue
+                try:
+                    if os.path.exists(dest) and os.path.getsize(dest) == size:
+                        t.add_bytes(row, size)
+                        with map_lock:
+                            done_map[e["fid"]] = dest
+                        node_file_done(row, True)
+                        return
+                except OSError:
+                    pass
 
                 # 2) 同名同大小副本复用
+                with map_lock:
+                    snapshot = list(done_map.values())
                 dup = None
-                for p in done_map.values():
+                for p in snapshot:
                     try:
                         if (os.path.basename(p) == os.path.basename(dest)
                                 and os.path.getsize(p) == size):
@@ -1034,43 +1143,60 @@ class App:
                         import shutil
                         os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
                         shutil.copyfile(dup, dest)
-                        t.finish_file(size, True)
-                        done_map[e["fid"]] = dest
-                        self.ui(self._set_task, row, "skip", 1.0)
-                        self.ui(self._render)
-                        continue
+                        t.add_bytes(row, size)
+                        with map_lock:
+                            done_map[e["fid"]] = dest
+                        node_file_done(row, True)
+                        return
                     except Exception:
                         pass
 
                 # 3) 取直链（rich_text 主通道，video 兜底）
-                self.ui(self.set_file, f"{k}/{n}  {name}")
-                self.ui(self.set_stat, "获取直链…", C_DIM)
-                direct = qs.get_direct_url(e["fid"], e["tok"])
+                with api_lock:
+                    if self.stop_flag:
+                        node_file_done(row, False)
+                        return
+                    direct = qs.get_direct_url(e["fid"], e["tok"])
                 if not direct:
-                    t.finish_file(size, False)
-                    self.ui(self._set_task, row, "fail", 0.0)
-                    self.ui(self._render)
-                    continue
+                    node_file_done(row, False)
+                    return
 
-                # 4) 流式下载（续传 / 校验 / 重试）
+                # 4) 流式下载（续传 / 校验 / 重试）—— 增量累加到所属节点
+                last = [0]
+
+                def cb(got, _row=row, _last=last):
+                    d = got - _last[0]
+                    if d > 0:
+                        _last[0] = got
+                        self.ui(self._on_prog, _row, d)
+
                 ok = stream_download(
                     direct, dest, size,
-                    on_progress=lambda got: self.ui(self._on_prog, got),
+                    on_progress=cb,
                     should_stop=lambda: self.stop_flag)
 
-                t.finish_file(size, ok)
                 if ok:
-                    done_map[e["fid"]] = dest
-                    self.ui(self._set_task, row, "done", 1.0)
-                else:
-                    self.ui(self._set_task, row, "fail", 0.0)
-                self.ui(self._render)
+                    with map_lock:
+                        done_map[e["fid"]] = dest
+                node_file_done(row, ok)
+
+            # 并发调度：所有节点的全部文件一起排队，勾几个下几个
+            jobs = [(row, e) for row, tt in picked for e in tt["files"]]
+            workers = max(1, min(MAX_PARALLEL, len(jobs)))
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(one, row, e) for row, e in jobs]
+                for f in futs:
+                    try:
+                        f.result()
+                    except Exception:
+                        pass
 
             if self.stop_flag:
-                self.ui(self.set_stat, f"已取消 · 成功 {t.ok} / 失败 {t.fail}", C_ERR)
+                self.ui(self.set_stat, f"已取消 · 完成 {t.ok} / 中断 {t.fail}", C_ERR)
                 self.ui(self.set_file, "已停止")
             elif t.fail == 0:
-                self.ui(self._finish_ok, t.ok, t.base, out_root)
+                self.ui(self._finish_ok, t.ok, t.done_bytes, out_root)
             else:
                 self.ui(self._finish_partial, t.ok, t.fail, out_root)
 
@@ -1086,39 +1212,43 @@ class App:
     # ---------- 刷新 ----------
     def _render(self):
         t = self.tk_prog
-        self.set_bar(t.frac)
-        pct = int(t.frac * 100)
-        if t.filename:
-            self.set_file(f"{t.index}/{t.count}  {t.filename}")
-        self.set_stat(
-            f"{pct}%  ·  {human_size(t.done_bytes)}/{human_size(t.total)}  ·  "
-            f"{human_size(t.speed)}/s  ·  剩 {fmt_eta(t.eta)}", C_TEXT)
+        frac = t.frac
+        self.set_bar(frac)
+        pct = int(frac * 100)
 
-    def _on_prog(self, got):
-        t = self.tk_prog
-        t.update_current(got)
-        cpct = (t.cur_done / t.cur_size) if t.cur_size else 0.0
-        i = t.row
-        if i in self.task_rows:
-            self.tasks[i]["prog"] = cpct
-            self._refresh_task(i)
-        pct = int(t.frac * 100)
-        self.set_bar(t.frac)
+        names, running = t.names(2)
+        if running:
+            finished = t.ok + t.fail
+            head = f"{finished}/{t.count}  {names[0]}" if names else f"{finished}/{t.count}"
+            if running > 1:
+                head += f"  +{running - 1} 个同时下载"
+            self.set_file(head)
+
+        extra = f"  ·  并发 {running}" if running > 1 else ""
         self.set_stat(
             f"{pct}%  ·  {human_size(t.done_bytes)}/{human_size(t.total)}  ·  "
-            f"{human_size(t.speed)}/s  ·  剩 {fmt_eta(t.eta)}", C_TEXT)
-        self.set_file(f"{t.index}/{t.count}  {t.filename}  {int(cpct * 100)}%")
+            f"{human_size(t.speed)}/s  ·  剩 {fmt_eta(t.eta)}{extra}", C_TEXT)
+
+    def _on_prog(self, row, delta):
+        t = self.tk_prog
+        t.add_bytes(row, delta)
+        rec = t.progress.get(row)
+        if rec and row in self.task_rows:
+            size = rec[1] or 1
+            self.tasks[row]["prog"] = min(rec[0] / size, 1.0)
+            self._refresh_task(row)
+        self._render()
 
     def _finish_ok(self, ok, size, out_root):
         self.last_out = out_root
         self.set_bar(1.0)
         self.set_file("")
-        self.set_stat(f"完成 {ok} 个 · {human_size(size)} · 点此打开目录", C_OK)
+        self.set_stat(f"完成 {ok} 项 · {human_size(size)} · 点此打开目录", C_OK)
 
     def _finish_partial(self, ok, fail, out_root):
         self.last_out = out_root
         self.set_file("")
-        self.set_stat(f"结束 · 成功 {ok} / 失败 {fail} · 点此打开", C_ERR)
+        self.set_stat(f"结束 · 完成 {ok} / 未完成 {fail} · 点此打开", C_ERR)
 
 
 # ---------------------------------------------------------------- 入口
@@ -1145,29 +1275,27 @@ def main():
             app.ph_on = False
             app._set_phase("busy")
             demo = [
-                ("夏日旅行 4K 原片.mp4", 842_000_000, "done", 1.0),
-                ("海边日落 延时摄影.mp4", 795_000_000, "done", 1.0),
-                ("第三天 城市漫步.mp4", 820_000_000, "run", 0.48),
-                ("照片原图 120 张.zip", 1_204_000_000, "wait", 0.0),
-                ("行程与预算.pdf", 4_500_000, "wait", 0.0),
-                ("背景音乐 无损音轨.flac", 38_200_000, "fail", 0.0),
-                ("文件清单.txt", 12_000, "skip", 1.0),
-                ("无人机航拍 全景.mp4", 706_000_000, "wait", 0.0),
-                ("花絮合集.mp4", 688_000_000, "skipsel", 0.0),
-                ("幕后记录.mp4", 745_000_000, "skipsel", 0.0),
-                ("修图预设包.zip", 92_000_000, "skipsel", 0.0),
-                ("拍摄说明.pdf", 52_000_000, "skipsel", 0.0),
+                # (名称, 大小, 状态, 进度, 类型, 文件数)
+                ("2026 旅行记录", 3_186_000_000, "done", 1.0, "dir", 6),
+                ("视频成片 4K", 2_420_000_000, "run", 0.48, "dir", 8),
+                ("照片原图", 1_204_000_000, "run", 0.31, "dir", 120),
+                ("夏日海边 延时摄影.mp4", 842_000_000, "run", 0.72, "file", 1),
+                ("行程与预算.pdf", 4_500_000, "run", 0.15, "file", 1),
+                ("文件清单.txt", 12_000, "run", 0.88, "file", 1),
+                ("修图预设包", 92_000_000, "skipsel", 0.0, "dir", 24),
+                ("拍摄说明.pdf", 52_000_000, "skipsel", 0.0, "file", 1),
             ]
-            app.tasks = [{"name": n, "size": s, "status": st, "prog": pr}
-                         for n, s, st, pr in demo]
-            app.selected = set(range(8))
+            app.tasks = [{"name": n, "size": s, "status": st, "prog": pr,
+                          "kind": k, "count": c, "files": [{}] * c}
+                         for n, s, st, pr, k, c in demo]
+            app.selected = {0, 1, 2, 3, 4, 5}
             app.out_dir = r"D:\Downloads\夸克分享"
             app._render_path()
             app._draw_tasks()
             app._update_count()
             app.set_bar(0.452)
-            app.set_file("3/8  第三天 城市漫步.mp4  48%")
-            app.set_stat("45%  ·  1.6GB/3.5GB  ·  11.4MB/s  ·  剩 2分51秒", C_TEXT)
+            app.set_file("1/6  2026 旅行记录/  +5 个同时下载")
+            app.set_stat("45%  ·  1.6GB/3.5GB  ·  11.4MB/s  ·  剩 2分51秒  ·  并发 6", C_TEXT)
         root.after(250, _demo)
 
     if "--shot" in sys.argv:
