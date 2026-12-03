@@ -1,10 +1,10 @@
 ---
-name: quark-h5-downloader
+name: quark-free-high-speed-download
 description: 免登录、无 Cookie、无会员、高速地从夸克网盘（pan.quark.cn）公开分享链接下载任意大小文件。当用户给出夸克分享链接并要求下载文件/文件夹、批量下载、或询问如何不登录下载夸克网盘资源时使用本技能。通过游客 stoken + H5 预览接口签发公开 CDN 直链，支持任意大小文件的高速下载。
 agent_created: true
 ---
 
-# Quark H5 Downloader
+# Quark Free High Speed Download
 
 ## Overview
 

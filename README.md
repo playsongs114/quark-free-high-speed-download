@@ -1,86 +1,155 @@
-# quark-h5-downloader
+# Quark Free High Speed Download
 
-> **夸克下载，不用登录，下载任何文件。**
+### 夸克网盘免费高速下载器
 
-**免登录、无 Cookie、无会员、无文件大小限制**——直接从夸克网盘公开分享链接下载文件的 AI 技能 / 独立命令行工具。一个 Python 文件搞定：分享链接进，文件出。
+> **不用登录 · 不花一分钱 · 速度不设限 · 贴个链接直接满速下**
 
-## 核心优势
+夸克网盘的分享链接，粘进来就能下。没有账号、没有会员、没有额度、没有限速、没有等待、没有广告。
 
-| 亮点 | 说明 |
-|---|---|
-| 🚀 **不用登录** | 不需要账号、Cookie、会员，拿到公开分享链接就能下 |
-| 📦 **任何文件、任意大小** | 从几 KB 到几十 GB 的大文件，一样畅快下载 |
-| ⚡ **下载速度快** | 走公开 CDN 高速通道，下载速度快 |
-| 📁 **整站下载** | 递归遍历整个分享文件夹，保留原始目录结构 |
-| 🎯 **灵活筛选** | 按关键词或 fid 精确下载指定文件 |
-| 🛡️ **稳健可靠** | 断点续传、大小校验、智能自动重试、同名副本去重复用 |
-| 🧩 **单文件** | 核心逻辑全在 `scripts/quark_dl.py` 一个文件里，可当 CLI 也可 import 当库 |
-| 🎬 **视频兜底** | 自动适配视频预览通道，多格式多分辨率 |
+两种形态，一个内核：**Windows 桌面 GUI**（双击即用，不装 Python）和 **命令行工具**（单文件，可 import 当库）。
 
-## 简单三步
+---
+
+## 它到底好在哪
+
+| 优点 | 具体是什么 |
+| :--- | :--- |
+| 🆓 **完全免费** | 不要会员、不要付费、不要积分、不要试用期。开源 MIT，永久免费 |
+| 🔓 **不用登录** | 不需要账号、不要扫码、不要 Cookie、不要手机号。连登录入口都不碰 |
+| ⚡ **满速下载** | 直连公开 CDN，不经任何中转服务器，能跑多快就跑多快，不给你压速 |
+| 📥 **直接下载** | 贴链接 → 预览 → 勾选 → 下载。四步到底，没有倒计时、没有跳转页 |
+| 📦 **不限大小** | 几 KB 的小 txt 到几十 GB 的整季视频，一视同仁，没有大小门槛 |
+| 🚫 **没有条数限制** | 一次下一个文件夹里的全部文件，不按个数卡你 |
+| 📁 **整目录递归** | 多层子文件夹原样还原，目录结构一点不乱 |
+| 🛡️ **断了能接着下** | 断点续传 + 大小校验 + 四次退避重试，网一抖不用从头再来 |
+| 🎬 **视频不挑格式** | 主通道拿不到直链时自动切视频预览通道，多分辨率多格式兜底 |
+
+---
+
+## 桌面版 · 双击就用
+
+下载地址：**[Releases → PLAYSONGS.exe](https://github.com/playsongs114/quark-free-high-speed-download/releases/latest)**
+
+单文件 `28 MB`，不依赖 Python，不写注册表，删掉 exe 就是彻底卸载。
+
+### 四步下完一个分享
 
 ```
-分享链接 → 游客 stoken → H5 直链 → 高速下载
+1. 粘贴链接   →   2. 点「预览」   →   3. 勾选要的文件   →   4. 点「下载」
 ```
 
-安装只要一行：
+「预览」只解析目录、不拉数据，先把里面有什么摆在眼前，勾完再下。不想下的直接不勾，一个字节都不浪费。
+
+### 界面里有什么
+
+| 区域 | 作用 |
+| :--- | :--- |
+| 链接输入框 | 粘贴任意夸克分享链接，带 `?pwd=` 提取码也行 |
+| 右侧按钮 | 自动三态：`预览` → `下载` → `取消` |
+| 整体进度条 | 全部选中文件的总进度 |
+| 当前文件行 | `3/12  第07集.mp4  48%`，单文件百分比实时跳 |
+| 速度行 | `45% · 1.6GB/3.5GB · 11.4MB/s · 剩 2分51秒`，速度走 4 秒滑动窗口 |
+| 保存路径行 | 显示当前目录，右侧「更改下载路径」随时换位置，配置持久保存 |
+| 文件任务框 | 勾选框 + 相对路径 + 大小 + 状态 + 行内进度线，滚轮翻页自动跟随当前任务 |
+
+### 键盘与交互
+
+| 操作 | 效果 |
+| :--- | :--- |
+| `Enter` | 等同于点右侧按钮 |
+| `Esc` | 关闭窗口 |
+| `Ctrl+V` | 粘贴链接 |
+| 点行任意位置 | 切换勾选 |
+| 点「全选」 | 全选 / 全不选 |
+| 点状态行 | 下载完成后直达输出目录 |
+| 点 `WeChat:ReLyfe1136` | 复制微信号到剪贴板 |
+| 点「点个星星吧!」 | 打开本项目主页 |
+| 右上 `—` | 最小化到任务栏 |
+| 拖标题区 | 移动窗口 |
+
+### 源码自己跑
+
+```bash
+pip install requests
+python desktop/playsongs_dl.py
+```
+
+需要 Python 3.8+ 和 Tk（Windows 官方安装包自带）。
+
+### 自己打包 exe
+
+```bash
+cd desktop
+pip install pillow pyinstaller
+pyinstaller --noconfirm --clean --onefile --noconsole ^
+  --name PLAYSONGS --icon app.ico ^
+  --add-data "IAmMusic.ttf;." ^
+  --paths "..\scripts" ^
+  --hidden-import quark_dl --hidden-import requests ^
+  --hidden-import urllib3 --hidden-import charset_normalizer ^
+  playsongs_dl.py
+```
+
+产物在 `dist/PLAYSONGS.exe`。
+
+---
+
+## 命令行版 · 单文件内核
+
+核心逻辑全在 `scripts/quark_dl.py` 一个文件里，`470` 行，零第三方依赖（除 `requests`）。
 
 ```bash
 pip install requests
 ```
 
-Python 3.8+ 均可，无需其他依赖。
-
-## 用法
-
 ```bash
-# 列出分享文件树
+# 列出分享里有什么
 python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx" -l
 
-# 下载全部文件（任意大小，免登录）
+# 全部下载（免登录、不限速、不限大小）
 python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx" -a
 
-# 下载到指定目录
+# 下到指定目录
 python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx" -a -o /path/to/out
 
-# 按关键词下载（逗号分隔，匹配文件名）
-python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx" -f "SK,教程"
+# 只下名字里带关键词的
+python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx" -f "教程,SK"
 
-# 按 fid 精确下载单个文件
+# 精确下某一个文件
 python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx" --fid <文件fid> -a
 
-# 试运行：只列将要下载的文件
+# 先看看会下哪些，不动手
 python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx" -f "SK" -dry
 
-# 带提取码的分享
+# 带提取码
 python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx?pwd=1234" -a
 ```
 
 ### 全部参数
 
 | 参数 | 说明 |
-|---|---|
+| :--- | :--- |
 | `url` | 分享链接或纯分享 ID（必填） |
 | `-a, --all` | 下载全部文件 |
-| `-l, --list` | 仅列出文件树 |
+| `-l, --list` | 仅列出文件树，不下载 |
 | `-f, --filter` | 按文件名关键词下载，逗号分隔 |
 | `--fid` | 按文件 fid 下载，可重复指定 |
 | `-o, --output` | 输出目录，默认 `./downloads` |
 | `--root-fid` | 起始目录 fid，默认 `0`（根目录） |
 | `--root-token` | 起始目录 share_fid_token |
 | `--base` | 输出路径前缀 |
-| `-dry, --dry` | 试运行，不实际下载 |
+| `-dry, --dry` | 试运行，只列将要下载的文件 |
 | `--no-resume` | 禁用断点续传 |
 | `-q, --quiet` | 静默模式 |
 
-### 作为库使用
+### 当库用
 
 ```python
 from quark_dl import QuarkShare
 
 qs = QuarkShare("https://pan.quark.cn/s/xxxxxx")
-qs.get_stoken()
-files = qs.tree()                      # 列出全部文件
+qs.get_stoken()                        # 拿游客 stoken，不用登录
+files = qs.tree()                      # 递归列出全部文件
 for f in files:
     if not f["is_dir"]:
         url = qs.get_direct_url(f["fid"], f["tok"])
@@ -88,28 +157,86 @@ for f in files:
             qs.download(url, f["path"], f["size"])
 ```
 
-## 作为 AI 技能使用
+---
 
-把整个 `quark-h5-downloader/` 目录放到 `~/.workbuddy/skills/`（用户级）或项目的 `.workbuddy/skills/`（项目级）。AI 读到 `SKILL.md` 后，遇到夸克分享下载任务会自动按 `scripts/quark_dl.py` 的工作流执行。
+## 当 AI 技能用
 
-## 接口链路速查
+把整个仓库目录放进 `~/.workbuddy/skills/`（用户级）或项目的 `.workbuddy/skills/`（项目级）。AI 读到 `SKILL.md` 后，遇到夸克分享下载任务会自动按 `scripts/quark_dl.py` 的工作流执行。
+
+---
+
+## 它是怎么做到的
+
+三步接口，全程游客身份，不碰任何账号体系。
 
 | 步骤 | 方法 | 端点 | 关键参数 |
-|---|---|---|---|
-| 1. 取 stoken | POST | `https://drive-pc.quark.cn/1/clouddrive/share/sharepage/token` | `pwd_id`, `passcode` |
-| 2. 列目录 | GET | `https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail` | `pwd_id`, `stoken`, `pdir_fid`, `share_fid_token`, `_page`, `_size` |
-| 3. 取直链 | GET | `https://drive.quark.cn/1/clouddrive/share/sharepage/rich_text/preview` | `fid`, `fid_token`, `fr=h5`, `pr=ucpro`, `pwd_id`, `stoken` |
+| :--- | :--- | :--- | :--- |
+| 1. 取 stoken | POST | `drive-pc.quark.cn/1/clouddrive/share/sharepage/token` | `pwd_id`, `passcode` |
+| 2. 列目录 | GET | `drive-pc.quark.cn/1/clouddrive/share/sharepage/detail` | `pwd_id`, `stoken`, `pdir_fid`, `share_fid_token`, `_page`, `_size` |
+| 3. 取直链 | GET | `drive.quark.cn/1/clouddrive/share/sharepage/rich_text/preview` | `fid`, `fid_token`, `fr=h5`, `pr=ucpro`, `pwd_id`, `stoken` |
+
+拿到的是夸克自己的公开 CDN 地址，下载请求直接打到 CDN，中间没有任何第三方中转。速度上限只取决于你的带宽和 CDN 节点质量。
+
+第 3 步走不通时，自动切 `video/preview` 通道，换三组 `base / fr / site` 参数重试，覆盖视频类文件。
+
+---
 
 ## 目录结构
 
 ```
-quark-h5-downloader/
-├── SKILL.md                  # 技能定义（AI 读取）
+quark-free-high-speed-download/
+├── desktop/                  # Windows 桌面版
+│   ├── playsongs_dl.py       # GUI 主程序（Tk，自绘无边框窗口）
+│   ├── make_icon3.py         # 应用图标生成器（改 stroke_for 调笔画粗细）
+│   ├── app.ico               # 图标，10 档尺寸 16~256
+│   ├── IAmMusic.ttf          # 标题字体
+│   └── Champignon.otf        # 图标字体
+├── scripts/
+│   └── quark_dl.py           # 核心下载器（单文件，CLI + 库）
+├── SKILL.md                  # AI 技能定义
 ├── README.md                 # 本文件
-└── scripts/
-    └── quark_dl.py           # 核心下载器（单文件，全部逻辑）
+└── LICENSE                   # MIT
 ```
+
+---
+
+## 环境要求
+
+| 形态 | 要求 |
+| :--- | :--- |
+| 桌面 exe | Windows 10/11 x64，无需任何运行时 |
+| 桌面源码 | Python 3.8+ 带 Tk，`pip install requests` |
+| 命令行 | Python 3.8+，`pip install requests` |
+
+---
+
+## 常见问题
+
+**会限速吗？**
+不会。请求直接打到夸克公开 CDN，本项目不设任何速度上限，也不做流量中转。
+
+**文件大小有上限吗？**
+没有。走的是 HTTP Range 分块流式写入，几十 GB 的文件一样下，内存占用恒定。
+
+**为什么不用登录？**
+夸克分享页对游客签发 `stoken`，H5 预览接口凭这个 token 就能拿到公开 CDN 直链。整个链路不需要账号身份。
+
+**下到一半断了怎么办？**
+重新点下载。已下载的部分保留为 `.part` 文件，会用 `Range: bytes=<已有长度>-` 续上，不会从头再来。
+
+**同名文件会重复下吗？**
+不会。已存在且大小一致直接跳过；同一个分享里内容相同的文件会走本地副本复制，秒出。
+
+---
+
+## 免责声明
+
+本项目仅用于下载**公开分享**的夸克网盘链接，不涉及账号登录、不破解任何权限、不绕过会员体系。请只下载你有权获取的内容，并遵守所在地区的法律法规与夸克网盘的服务条款。使用本工具产生的后果由使用者自行承担。
+
+---
 
 ## License
 
-MIT
+MIT © playsongs114
+
+**觉得好用就点个 ⭐ Star，这是唯一的要求。**

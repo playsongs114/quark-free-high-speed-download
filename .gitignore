@@ -10,3 +10,8 @@ downloads/
 .DS_Store
 .idea/
 .vscode/
+
+dist/
+build/
+*.spec
+*.log
