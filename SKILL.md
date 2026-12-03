@@ -10,7 +10,9 @@ agent_created: true
 
 从夸克网盘公开分享链接直接下载文件，**无需登录、无需 Cookie、无需会员**。核心是三步 API 链路：用分享 ID 换游客 `stoken`，递归列出分享树拿到每个文件的 `fid` + `share_fid_token`，再用 H5 预览接口换取公开 CDN 下载直链。
 
-关键事实：夸克 PC 端 `/1/clouddrive/file/download` 接口对游客只放行单张图片、大文件返回 401（`pc web guest only allows single image`）；但 H5 预览接口 `/1/clouddrive/share/sharepage/rich_text/preview` 会对游客签发 `https://dl-c-*.drive.quark.cn` 的公开文件直链，可下载任意大小文件。这是本技能能"无任何条件下载"的根本原因。
+关键事实：夸克 PC 端 `/1/clouddrive/file/download` 接口对游客只放行单张图片、大文件返回 401（`pc web guest only allows single image`）；H5 页面游客点击下载走的 `file/share/download` 也有 10MB 硬限（`23018`，直链 `dl-guest-*`，`range_size=10485760`，只放行前 10MB）。但 H5 预览接口 `/1/clouddrive/share/sharepage/rich_text/preview` 会对游客签发 `https://dl-c-*.drive.quark.cn` 的公开文件直链，**支持 HTTP Range、可下载任意大小文件**。这是本技能能"无任何条件下载"的根本原因。
+
+实测（2026-12-03）：19.8MB 的 exe 经 `rich_text/preview` 拿到直链，CDN 返回 `206` + `Content-Range: bytes 0-1023/20709376`，脚本 6.2 秒完整落盘 `20709376` 字节，全程游客态、零登录。主通道固定为 `rich_text/preview`，`file/share/download` 不作回退。
 
 ## When to Use
 
