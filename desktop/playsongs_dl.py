@@ -338,6 +338,7 @@ class Tracker:
         self.active = 0
         self.progress = {}        # row -> [done, size, name]
         self.running = {}         # row -> name（当前在下的）
+        self.row_samples = {}     # row -> [(t, pos)] 每行自己的速度窗口
         self._lock = threading.RLock()
         self._samples = []
         self._last_speed = 0.0
@@ -350,6 +351,7 @@ class Tracker:
             self.active = 0
             self.progress.clear()
             self.running.clear()
+            self.row_samples.clear()
             self._samples.clear()
             self._last_speed = 0.0
 
@@ -361,6 +363,7 @@ class Tracker:
         with self._lock:
             self.progress[row] = [0, int(size or 0), name]
             self.running[row] = name
+            self.row_samples[row] = []
             self.active = len(self.running)
 
     def add_bytes(self, row, n):
@@ -383,15 +386,34 @@ class Tracker:
                 dt = now - t0
                 if dt > 0.3:
                     self._last_speed = max((pos - b0) / dt, 0.0)
+            # 每行自己的速度
+            s = self.row_samples.setdefault(row, [])
+            s.append((now, rec[0] if rec else 0))
+            while len(s) > 2 and now - s[0][0] > self.WINDOW:
+                s.pop(0)
 
     def finish_node(self, row, success):
         with self._lock:
             self.running.pop(row, None)
             self.active = len(self.running)
+            self.row_samples.pop(row, None)
             if success:
                 self.ok += 1
             else:
                 self.fail += 1
+
+    def row_speed(self, row):
+        """这一行最近 4 秒的平均速度。"""
+        with self._lock:
+            s = self.row_samples.get(row) or []
+            if len(s) < 2:
+                return 0.0
+            t0, b0 = s[0]
+            t1, b1 = s[-1]
+            dt = t1 - t0
+            if dt < 0.3:
+                return 0.0
+            return max((b1 - b0) / dt, 0.0)
 
     def _done_locked(self):
         n = 0
@@ -966,17 +988,18 @@ class App:
             label = (t["name"] + "/") if is_dir else t["name"]
             if is_dir:
                 name_col = {"run": C_WHITE, "done": "#C9C9C9"}.get(st, name_col)
-            c.create_text(nx + P(2), cy, text=self._fitf_tail(
-                self.f_11, label, P(396) - depth * P(17)),
-                fill=name_col, font=self.f_11, anchor="w", tags=("tk",))
+            label_fit = self._fitf_tail(self.f_11, label, P(368) - depth * P(17))
+            c.create_text(nx + P(2), cy, text=label_fit,
+                          fill=name_col, font=self.f_11, anchor="w", tags=("tk",))
 
-            right = f"{t['count']} 个文件" if is_dir else human_size(t["size"])
-            c.create_text(P(646), cy, text=right, fill="#464646",
-                          font=self.f_10, anchor="e", tags=("tk",))
+            suffix = f"{t['count']} 个文件" if is_dir else human_size(t["size"])
+            sx = nx + P(2) + self.f_11.measure(label_fit) + P(9)
+            c.create_text(sx, cy, text=f"· {suffix}", fill="#464646",
+                          font=self.f_10, anchor="w", tags=("tk",))
 
-            txt, col = self._status_text(t)
-            st_id = c.create_text(P(700), cy, text=txt, fill=col,
-                                  font=self.f_10, anchor="e", tags=("tk",))
+            txt, col = self._status_text(t, i)
+            st_id = c.create_text(P(700), cy, text=self._fitf(self.f_10, txt, P(150)),
+                                  fill=col, font=self.f_10, anchor="e", tags=("tk",))
 
             line_id = None
             if st == "run":
@@ -988,11 +1011,14 @@ class App:
 
             self.task_rows[i] = {"status": st_id, "line": line_id}
 
-    @staticmethod
-    def _status_text(t):
+    def _status_text(self, t, row=None):
         st = t["status"]
         if st == "run":
-            return f"{int(t['prog'] * 100)}%", C_WHITE
+            pct = int(t["prog"] * 100)
+            spd = self.tk_prog.row_speed(row) if row is not None else 0.0
+            if spd >= 1024:
+                return f"{pct}% · {human_size(spd)}/s", C_WHITE
+            return f"{pct}%", C_WHITE
         if st == "done":
             return "完成", C_OK
         if st == "fail":
@@ -1008,8 +1034,9 @@ class App:
             return
         t = self.tasks[i]
         row = self.task_rows[i]
-        txt, col = self._status_text(t)
-        self.canvas.itemconfig(row["status"], text=txt, fill=col)
+        txt, col = self._status_text(t, i)
+        self.canvas.itemconfig(row["status"],
+                               text=self._fitf(self.f_10, txt, P(150)), fill=col)
 
         top = P(self.LIST_TOP) + (i - self.task_off) * P(self.ROW_H)
         x0 = self._name_x(i) + P(2)
@@ -1489,6 +1516,21 @@ def main():
             for p, (st, pr) in want.items():
                 app.node_state[p] = [st, pr]
             app._flatten_rows()
+
+            # 给运行中的行灌一段速度样本，演示时能看到每行自己的速度
+            spd = {
+                "2026 旅行记录/视频成片 4K": 4_200_000,
+                "2026 旅行记录/照片原图": 2_800_000,
+                "2026 旅行记录/夏日海边 延时摄影.mp4": 3_100_000,
+                "2026 旅行记录/行程与预算.pdf": 900_000,
+                "2026 旅行记录/文件清单.txt": 300_000,
+            }
+            now = time.time()
+            for i, tt in enumerate(app.tasks):
+                v = spd.get(tt["path"])
+                if v:
+                    app.tk_prog.row_samples[i] = [(now - 3.0, 0.0), (now, v * 3.0)]
+            app._draw_tasks()
 
             app.out_dir = r"D:\Downloads\夸克分享"
             app._render_path()

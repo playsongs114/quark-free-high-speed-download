@@ -31,7 +31,7 @@
 
 ![PLAYSONGS 界面](desktop/screenshots/main.png)
 
-下载地址：**[Releases → PLAYSONGS.exe](https://github.com/playsongs114/quark-free-high-speed-download/releases/latest)**
+下载地址：**[点这里直接下 PLAYSONGS.exe](./PLAYSONGS.exe?raw=true)**（仓库内文件，右键另存也行）
 
 单文件 `28 MB`，不依赖 Python，不写注册表，删掉 exe 就是彻底卸载。
 
@@ -75,6 +75,7 @@
 | 速度行 | `45% · 1.6GB/3.5GB · 11.4MB/s · 剩 2分51秒 · 并发 6`，速度走 4 秒滑动窗口 |
 | 保存路径行 | 显示当前目录，右侧「更改下载路径」随时换位置，配置持久保存 |
 | 文件任务框 | 勾选框 + 三角展开 + 层级缩进 + 大小 + 状态 + 行内进度线，滚轮翻页自动跟随当前任务 |
+| 每行速度 | 正在下的每一行右侧自己带速度，`48% · 4.0MB/s`，哪条快哪条慢一眼看出来 |
 
 ### 并发下载
 
@@ -87,6 +88,7 @@
 - 每个文件独立走「取直链 → 断点续传 → 大小校验」全流程，互不影响
 - 某个文件失败不影响其他文件，失败的单独标红，其余照常下完
 - 同一把锁只保护接口调用（`get_direct_url` 非线程安全），下载本体完全并行
+- 每行自带速度：`48% · 4.0MB/s`，独立 4 秒滑动窗口，不受其他文件拖累
 - 总速度是所有活跃文件速度之和，进度条按「已下字节 / 全部选中字节」计算
 - 硬顶 16 路，防手滑勾上百个把连接数打爆；正常用量够不着
 
@@ -224,12 +226,16 @@ for f in files:
 
 ```
 quark-free-high-speed-download/
-├── desktop/                  # Windows 桌面版
+├── PLAYSONGS.exe             # 桌面版成品，直接下载就能跑
+├── desktop/                  # Windows 桌面版源码
 │   ├── playsongs_dl.py       # GUI 主程序（Tk，自绘无边框窗口）
 │   ├── make_icon3.py         # 应用图标生成器（改 stroke_for 调笔画粗细）
+│   ├── make_shot.py          # README 界面图生成
+│   ├── test_tree.py          # 目录树 / 勾选逻辑自检
 │   ├── app.ico               # 图标，10 档尺寸 16~256
 │   ├── IAmMusic.ttf          # 标题字体
-│   └── Champignon.otf        # 图标字体
+│   ├── Champignon.otf        # 图标字体
+│   └── screenshots/          # 界面截图
 ├── scripts/
 │   └── quark_dl.py           # 核心下载器（单文件，CLI + 库）
 ├── SKILL.md                  # AI 技能定义

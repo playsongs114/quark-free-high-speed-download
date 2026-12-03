@@ -71,6 +71,20 @@ for p, st in {
     app.node_state[p] = list(st)
 app._flatten_rows()
 
+spd = {
+    "2026 旅行记录/视频成片 4K": 4_200_000,
+    "2026 旅行记录/照片原图": 2_800_000,
+    "2026 旅行记录/夏日海边 延时摄影.mp4": 3_100_000,
+    "2026 旅行记录/行程与预算.pdf": 900_000,
+    "2026 旅行记录/文件清单.txt": 300_000,
+}
+now = time.time()
+for i, tt in enumerate(app.tasks):
+    v = spd.get(tt["path"])
+    if v:
+        app.tk_prog.row_samples[i] = [(now - 3.0, 0.0), (now, v * 3.0)]
+app._draw_tasks()
+
 app.out_dir = r"D:\Downloads\夸克分享"
 app._render_path()
 app.set_bar(0.452)
