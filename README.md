@@ -31,9 +31,9 @@
 
 ![PLAYSONGS 界面](desktop/screenshots/main.png)
 
-下载地址：**[点这里直接下 PLAYSONGS.exe](./PLAYSONGS.exe?raw=true)**（仓库内文件，右键另存也行）
+下载地址：**[Releases 页取 PLAYSONGS.exe](https://github.com/playsongs114/quark-free-high-speed-download/releases/latest)**
 
-单文件 `28 MB`，不依赖 Python，不写注册表，删掉 exe 就是彻底卸载。
+单文件 `37.7 MB`，Python 解释器、Tk 运行时、TLS 库、字体全部封在 exe 内部，解压即跑。不依赖 Python、不依赖 VC++ 运行库、不依赖 .NET、不写注册表，U 盘拷到任何一台 Windows 10/11 x64 都能双击打开，删掉 exe 就是彻底卸载。
 
 ### 四步下完一个分享
 
@@ -239,7 +239,6 @@ for f in files:
 
 ```
 quark-free-high-speed-download/
-├── PLAYSONGS.exe             # 桌面版成品，直接下载就能跑
 ├── desktop/                  # Windows 桌面版源码
 │   ├── playsongs_dl.py       # GUI 主程序（Tk，自绘无边框窗口）
 │   ├── make_icon3.py         # 应用图标生成器（改 stroke_for 调笔画粗细）
