@@ -13,16 +13,6 @@
 
 `rich_text/preview` 对普通文件（exe/zip/rar/pdf 等）同样有效，返回公开 CDN 文件地址，支持任意大小文件的高速下载。
 
-## 高速下载实测
-
-| 项目 | 结果 |
-|---|---|
-| 测试文件 | 19.8MB 大型 exe 文件 |
-| CDN 响应 | `206 Partial Content`，`Content-Range: bytes 0-1023/20709376` |
-| 下载耗时 | 6.2 秒完整落盘 |
-| 完整字节 | `20709376`，大小校验通过 |
-| 登录状态 | 全程游客态，零登录 |
-
 ## 统一请求头
 
 API 阶段（token / detail / preview）：
