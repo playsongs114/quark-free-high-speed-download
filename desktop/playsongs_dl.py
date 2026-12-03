@@ -260,38 +260,67 @@ def stream_download(url: str, dest: str, expect_size: int,
 
 # ---------------------------------------------------------------- 目录聚合
 
-def build_nodes(entries):
-    """把 walk() 的扁平列表折叠成顶层节点。
+def build_tree(entries):
+    """把 walk() 的扁平列表建成目录树。
 
-    分享根目录下有几个条目就显示几行：目录合成一行（带文件数与总大小），
-    散落在根目录的文件各占一行。子目录里的文件不单独铺开。
+    根层只显示分享根目录下的条目：目录合成一行（带文件数与总大小），
+    散落在根目录的文件各占一行。目录行可以点箭头进去，里面的子目录继续可进。
+    每个目录节点都带 files —— 它下面全部后代文件，用于整体勾选与下载。
     """
-    nodes = []
+    nodes = {}
     for e in entries:
-        if "/" in e["path"]:            # 不是顶层条目，归到它所属的目录节点
-            continue
-        if e["is_dir"]:
-            pfx = e["path"] + "/"
-            sub = [x for x in entries
-                   if (not x["is_dir"]) and x["path"].startswith(pfx)]
-            nodes.append({
-                "kind": "dir",
-                "name": e["name"],
-                "path": e["path"],
-                "size": sum(int(x["size"] or 0) for x in sub),
-                "count": len(sub),
-                "files": sub,
-            })
+        path = e["path"]
+        nodes[path] = {
+            "kind": "dir" if e["is_dir"] else "file",
+            "name": e["name"],
+            "path": path,
+            "size": int(e["size"] or 0),
+            "entry": e,
+            "children": [],
+            "files": [] if e["is_dir"] else [e],
+            "count": 0,
+            "expanded": False,
+        }
+
+    roots = []
+    for e in entries:
+        node = nodes[e["path"]]
+        parent = e["path"].rsplit("/", 1)[0] if "/" in e["path"] else ""
+        box = nodes.get(parent)
+        if box is not None and box["kind"] == "dir":
+            box["children"].append(node)
         else:
-            nodes.append({
-                "kind": "file",
-                "name": e["name"],
-                "path": e["path"],
-                "size": int(e["size"] or 0),
-                "count": 1,
-                "files": [e],
-            })
-    return nodes
+            roots.append(node)
+
+    def fold(ns):
+        """目录在前、原顺序不乱；从底往上累加文件数与总大小。"""
+        ns.sort(key=lambda n: 0 if n["kind"] == "dir" else 1)
+        for n in ns:
+            if n["kind"] != "dir":
+                n["count"] = 1
+                continue
+            fold(n["children"])
+            files = []
+            total = 0
+            for ch in n["children"]:
+                files.extend(ch["files"])
+                total += ch["size"]
+            n["files"] = files
+            n["count"] = len(files)
+            n["size"] = total
+
+    fold(roots)
+    return roots
+
+
+def all_nodes(roots):
+    """先序遍历整棵树，拿到全部节点（含折叠起来的）。"""
+    stack, out = list(reversed(roots)), []
+    while stack:
+        n = stack.pop()
+        out.append(n)
+        stack.extend(reversed(n["children"]))
+    return out
 
 
 # ---------------------------------------------------------------- 进度统计
@@ -422,7 +451,10 @@ class App:
         # 状态机：idle(待预览) → ready(已预览可勾选) → busy(下载中)
         self.phase = "idle"
         self.files = []          # 原始文件元数据（fid / tok / path / size）
-        self.selected = set()    # 勾选的行号
+        self.selected = set()    # 勾选的文件 path（只存文件，目录状态由它推算）
+        self.tree = []           # 预览出来的目录树根节点
+        self.expanded = set()    # 已展开的目录 path
+        self.node_state = {}     # path -> [status, prog]，折叠重排后状态不丢
         self.qs = None           # 已认证的 QuarkShare 实例
         self.last_url = ""
         self.share_title = ""
@@ -631,12 +663,15 @@ class App:
         r.bind("<Escape>", lambda ev: r.destroy())
 
     def _drag_start(self, ev):
-        # 点在任务行上 → 切换勾选，不拖窗口
+        # 点在任务行上 → 箭头切展开，其他位置切勾选；都不拖窗口
         y = ev.y / SCALE
         if self.tasks and self.phase == "ready" and self.BOX_TOP <= y <= self.BOX_BOT:
             idx = self._row_at(y)
             if idx is not None:
-                self._toggle(idx)
+                if self._arrow_hit(idx, ev.x / SCALE):
+                    self._expand(idx)
+                else:
+                    self._toggle(idx)
                 self._drag = None
                 return
         self._drag = (ev.x_root, ev.y_root, self.root.winfo_x(), self.root.winfo_y())
@@ -647,22 +682,70 @@ class App:
         i = int((y - self.LIST_TOP) // self.ROW_H) + self.task_off
         return i if 0 <= i < len(self.tasks) else None
 
-    def _toggle(self, i):
-        if i in self.selected:
-            self.selected.discard(i)
+    def _name_x(self, i):
+        """行 i 的名称起始横坐标（按层级缩进）。"""
+        return P(94) + self.tasks[i].get("depth", 0) * P(17)
+
+    def _arrow_hit(self, i, x):
+        """点的是目录行的箭头区域吗。"""
+        t = self.tasks[i]
+        if t.get("kind") != "dir":
+            return False
+        nx = self._name_x(i)
+        return (nx - P(18)) <= x <= (nx - P(2))
+
+    def _expand(self, i):
+        t = self.tasks[i]
+        node = t.get("node")
+        if node is None or node["kind"] != "dir":
+            return
+        p = node["path"]
+        if p in self.expanded:
+            self.expanded.discard(p)
         else:
-            self.selected.add(i)
+            self.expanded.add(p)
+        self._flatten_rows()
+
+    def _is_on(self, node):
+        """文件看自己，目录看后代是否全选。"""
+        if node["kind"] == "file":
+            return node["path"] in self.selected
+        fs = node["files"]
+        return bool(fs) and all(f["path"] in self.selected for f in fs)
+
+    def _is_half(self, node):
+        """目录部分选中：有选中的后代，但不是全部。"""
+        if node["kind"] == "file":
+            return False
+        fs = node["files"]
+        hit = sum(1 for f in fs if f["path"] in self.selected)
+        return 0 < hit < len(fs)
+
+    def _toggle(self, i):
+        node = self.tasks[i].get("node")
+        if node is None:
+            return
+        if node["kind"] == "file":
+            p = node["path"]
+            self.selected.discard(p) if p in self.selected else self.selected.add(p)
+        else:
+            fs = [f["path"] for f in node["files"]]
+            if all(p in self.selected for p in fs):
+                for p in fs:
+                    self.selected.discard(p)
+            else:
+                self.selected.update(fs)
         self._draw_tasks()
         self._update_count()
 
     def _toggle_all(self):
         if not self.tasks:
             return
-        usable = {i for i, t in enumerate(self.tasks) if t.get("files")}
-        if usable and usable <= self.selected:
+        every = [f["path"] for f in self.files]
+        if every and all(p in self.selected for p in every):
             self.selected.clear()
         else:
-            self.selected = set(usable)
+            self.selected = set(every)
         self._draw_tasks()
         self._update_count()
 
@@ -676,6 +759,9 @@ class App:
             self.files = []
             self.qs = None
             self.tasks = []
+            self.tree = []
+            self.expanded.clear()
+            self.node_state.clear()
             self.selected.clear()
             self.task_off = 0
             self._draw_tasks()
@@ -834,33 +920,55 @@ class App:
             t = self.tasks[i]
             top = P(self.LIST_TOP) + (i - self.task_off) * P(self.ROW_H)
             cy = top + P(16)
+            node = t.get("node")
+            is_dir = t.get("kind") == "dir"
+            depth = t.get("depth", 0)
 
-            # 勾选框
+            # 勾选框（目录可半选）
             bx, bs = P(58), P(15)
             half = bs // 2
-            on = i in self.selected
+            on = bool(node) and self._is_on(node)
+            half_on = bool(node) and self._is_half(node)
             c.create_rectangle(
                 bx, cy - half, bx + bs, cy + half,
                 fill=C_WHITE if on else C_PANEL,
-                outline=C_WHITE if on else "#3C3C3C",
+                outline=C_WHITE if (on or half_on) else "#3C3C3C",
                 width=max(P(1), 1), tags=("tk",))
             if on:
                 c.create_line(
                     bx + P(3.5), cy, bx + P(6), cy + P(3.2), bx + bs - P(3), cy - P(3.4),
                     fill="#0A0A0A", width=max(P(2), 1),
                     capstyle="round", joinstyle="round", tags=("tk",))
+            elif half_on:
+                c.create_line(
+                    bx + P(3.5), cy, bx + bs - P(3.5), cy,
+                    fill="#0A0A0A", width=max(P(2), 1),
+                    capstyle="round", tags=("tk",))
+
+            nx = self._name_x(i)
+            # 目录箭头：▸ 折叠 / ▾ 展开
+            if is_dir:
+                ax = nx - P(12)
+                if node and node.get("expanded"):
+                    c.create_polygon(ax - P(1), cy - P(3), ax + P(9), cy - P(3),
+                                     ax + P(4), cy + P(3),
+                                     fill="#8A8A8A", outline="", tags=("tk",))
+                else:
+                    c.create_polygon(ax, cy - P(4), ax + P(7), cy,
+                                     ax, cy + P(4),
+                                     fill="#8A8A8A", outline="", tags=("tk",))
 
             st = t["status"]
             name_col = {"run": C_WHITE, "done": "#C9C9C9", "fail": "#B06A6A",
                         "skip": "#8A8A8A", "skipsel": "#4A4A4A",
                         "wait": "#6A6A6A"}.get(st, "#8A8A8A")
 
-            is_dir = t.get("kind") == "dir"
             label = (t["name"] + "/") if is_dir else t["name"]
             if is_dir:
                 name_col = {"run": C_WHITE, "done": "#C9C9C9"}.get(st, name_col)
-            c.create_text(P(94), cy, text=self._fitf_tail(self.f_11, label, P(400)),
-                          fill=name_col, font=self.f_11, anchor="w", tags=("tk",))
+            c.create_text(nx + P(2), cy, text=self._fitf_tail(
+                self.f_11, label, P(396) - depth * P(17)),
+                fill=name_col, font=self.f_11, anchor="w", tags=("tk",))
 
             right = f"{t['count']} 个文件" if is_dir else human_size(t["size"])
             c.create_text(P(646), cy, text=right, fill="#464646",
@@ -872,9 +980,10 @@ class App:
 
             line_id = None
             if st == "run":
-                w = int((P(700) - P(94)) * t["prog"])
+                x0 = nx + P(2)
+                w = int((P(700) - x0) * t["prog"])
                 line_id = c.create_rectangle(
-                    P(94), top + P(30), P(94) + max(w, 1), top + P(31),
+                    x0, top + P(30), x0 + max(w, 1), top + P(31),
                     fill="#3E3E3E", outline="", tags=("tk",))
 
             self.task_rows[i] = {"status": st_id, "line": line_id}
@@ -903,28 +1012,65 @@ class App:
         self.canvas.itemconfig(row["status"], text=txt, fill=col)
 
         top = P(self.LIST_TOP) + (i - self.task_off) * P(self.ROW_H)
+        x0 = self._name_x(i) + P(2)
         if t["status"] == "run":
-            w = int((P(700) - P(94)) * t["prog"])
+            w = int((P(700) - x0) * t["prog"])
             if row["line"] is None:
                 row["line"] = self.canvas.create_rectangle(
-                    P(94), top + P(30), P(94) + max(w, 1), top + P(31),
+                    x0, top + P(30), x0 + max(w, 1), top + P(31),
                     fill="#3E3E3E", outline="", tags=("tk",))
             else:
-                self.canvas.coords(row["line"], P(94), top + P(30),
-                                   P(94) + max(w, 1), top + P(31))
+                self.canvas.coords(row["line"], x0, top + P(30),
+                                   x0 + max(w, 1), top + P(31))
         elif row["line"] is not None:
             self.canvas.delete(row["line"])
             row["line"] = None
 
-    def _init_tasks(self, nodes):
-        self.tasks = [{"name": n["name"], "size": int(n["size"] or 0),
-                       "kind": n.get("kind", "file"), "count": n.get("count", 1),
-                       "files": n.get("files", []),
-                       "status": "wait", "prog": 0.0} for n in nodes]
-        self.task_off = 0
+    def _init_tasks(self, roots):
+        self.tree = roots
+        self.expanded = set()                          # 全部折叠，只看根层
         self.selected = set()                          # 默认一个都不勾
+        self.node_state.clear()
+        self.task_off = 0
+        self._flatten_rows()
+
+    def _flatten(self):
+        """按当前展开状态把树摊成可见行序列。"""
+        rows = []
+
+        def walk(ns, depth):
+            for n in ns:
+                n["depth"] = depth
+                n["expanded"] = n["path"] in self.expanded
+                rows.append(n)
+                if n["kind"] == "dir" and n["expanded"]:
+                    walk(n["children"], depth + 1)
+
+        walk(self.tree, 0)
+        return rows
+
+    def _flatten_rows(self, keep_row=None):
+        nodes = self._flatten()
+        self.tasks = []
+        for n in nodes:
+            st, prog = self.node_state.get(n["path"], ("wait", 0.0))
+            self.tasks.append({
+                "node": n, "name": n["name"], "path": n["path"],
+                "kind": n["kind"], "size": n["size"], "count": n["count"],
+                "files": n["files"], "depth": n["depth"],
+                "status": st, "prog": prog,
+            })
+        # 展开 / 收起后视口不要跑到空行上
+        maxoff = max(0, len(self.tasks) - self.VISIBLE)
+        self.task_off = max(0, min(self.task_off, maxoff))
         self._draw_tasks()
         self._update_count()
+
+    def _collapse_all(self):
+        """下载开始前全部收起：进度统一汇总到根层节点行。"""
+        self.expanded = set()
+        self.task_off = 0
+        self._flatten_rows()
 
     def _set_task(self, i, status, prog=None, scroll=True):
         if not (0 <= i < len(self.tasks)):
@@ -933,6 +1079,7 @@ class App:
         t["status"] = status
         if prog is not None:
             t["prog"] = max(0.0, min(1.0, prog))
+        self.node_state[t["path"]] = [t["status"], t["prog"]]
         if scroll and i < self.task_off:
             self.task_off = i
             self._draw_tasks()
@@ -944,11 +1091,11 @@ class App:
         self._update_count()
 
     def _update_count(self):
-        n = len(self.tasks)
-        if not n:
+        total = len(self.files)
+        if not total:
             self.canvas.itemconfig(self.task_count_id, text="0/0")
             return
-        self.canvas.itemconfig(self.task_count_id, text=f"{len(self.selected)}/{n}")
+        self.canvas.itemconfig(self.task_count_id, text=f"{len(self.selected)}/{total}")
 
     # ---------- 按钮（三态：预览 / 下载 / 取消） ----------
     def _set_phase(self, phase):
@@ -987,6 +1134,8 @@ class App:
             self.tk_prog = Tracker()
             self.set_bar(0)
             self.set_stat("准备下载…", C_DIM)
+            self.node_state.clear()        # 上一次的完成状态不带到这一轮
+            self._collapse_all()           # 收起成根层，进度按根层节点汇总
             self._set_phase("busy")
             threading.Thread(target=self._download_worker, daemon=True).start()
             return
@@ -1002,6 +1151,9 @@ class App:
         self.files = []
         self.qs = None
         self.tasks = []
+        self.tree = []
+        self.expanded.clear()
+        self.node_state.clear()
         self.selected.clear()
         self.task_off = 0
         self._draw_tasks()
@@ -1024,8 +1176,8 @@ class App:
             self.ui(self.set_stat, f"列出目录 · {title}", C_DIM)
 
             entries = qs.tree()
-            nodes = build_nodes(entries)
-            if not nodes:
+            roots = build_tree(entries)
+            if not roots:
                 self.ui(self.set_stat, "分享内没有可下载的文件", C_ERR)
                 self.ui(self._set_phase, "idle")
                 return
@@ -1035,9 +1187,10 @@ class App:
             self.qs = qs
             self.share_title = title
             self.files = files
-            self.ui(self._init_tasks, nodes)          # 默认一个都不勾
+            self.ui(self._init_tasks, roots)          # 默认一个都不勾
             self.ui(self.set_stat,
-                    f"{len(nodes)} 项 · {len(files)} 个文件 · 共 {human_size(total)} · 勾选后点下载",
+                    f"{len(roots)} 项 · {len(files)} 个文件 · 共 {human_size(total)} · "
+                    f"点箭头可进子目录",
                     C_OK)
             self.ui(self._set_phase, "ready")
         except Exception as ex:
@@ -1059,20 +1212,38 @@ class App:
                 self.ui(self._set_phase, "idle")
                 return
 
-            picked = [(i, tt) for i, tt in enumerate(self.tasks)
-                      if i in sel and tt.get("files")]
+            # 选中是按文件记的，这里归到它所属的可见行（下载前已折叠成根层）
+            file_by_path = {e["path"]: e for e in self.files}
+            row_of = {}
+            for i, tt in enumerate(self.tasks):
+                for e in tt["files"]:
+                    row_of.setdefault(e["path"], i)
+
+            buckets = {}
+            for p in sel:
+                r = row_of.get(p)
+                e = file_by_path.get(p)
+                if r is not None and e is not None:
+                    buckets.setdefault(r, []).append(e)
+
+            picked = []
+            for row in sorted(buckets):
+                tt = self.tasks[row]
+                fs = buckets[row]
+                label = (tt["name"] + "/") if tt.get("kind") == "dir" else tt["name"]
+                picked.append((row, label, fs, sum(int(e["size"] or 0) for e in fs)))
             if not picked:
                 self.ui(self.set_stat, "请先勾选要下载的项目", C_ERR)
                 self.ui(self._set_phase, "ready")
                 return
 
-            total_size = sum(int(tt["size"] or 0) for _i, tt in picked)
+            total_size = sum(p[3] for p in picked)
             t.reset(len(picked))
             t.set_total(total_size)      # 必须在 reset 之后：reset 会清零总量
 
-            # 未勾选的直接标灰，不参与统计
+            # 没有选中文件的行直接标灰，不参与统计
             for i in range(len(self.tasks)):
-                if i not in sel:
+                if i not in buckets:
                     self.ui(self._set_task, i, "skipsel", 0.0, False)
 
             os.makedirs(out_root, exist_ok=True)
@@ -1081,13 +1252,12 @@ class App:
             api_lock = threading.Lock()      # QuarkShare 非线程安全，取直链串行化
 
             # 每个节点还剩几个文件没跑完
-            left = {row: len(tt["files"]) for row, tt in picked}
-            nfail = {row: 0 for row, _tt in picked}
+            left = {row: len(fs) for row, _lb, fs, _sz in picked}
+            nfail = {row: 0 for row, _lb, _fs, _sz in picked}
 
             # 节点注册：一个目录 / 一个文件 占一行
-            for row, tt in picked:
-                label = (tt["name"] + "/") if tt.get("kind") == "dir" else tt["name"]
-                t.begin_node(row, label, tt["size"])
+            for row, label, _fs, sz in picked:
+                t.begin_node(row, label, sz)
                 self.ui(self._set_task, row, "run", 0.0, False)
             self.ui(self._render)
 
@@ -1181,7 +1351,7 @@ class App:
                 node_file_done(row, ok)
 
             # 并发调度：所有节点的全部文件一起排队，勾几个下几个
-            jobs = [(row, e) for row, tt in picked for e in tt["files"]]
+            jobs = [(row, e) for row, _lb, fs, _sz in picked for e in fs]
             workers = max(1, min(MAX_PARALLEL, len(jobs)))
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1273,26 +1443,55 @@ def main():
             app.entry.insert(0, "https://pan.quark.cn/s/b4f2c37ba597")
             app.entry.configure(fg=C_TEXT)
             app.ph_on = False
-            app._set_phase("busy")
-            demo = [
-                # (名称, 大小, 状态, 进度, 类型, 文件数)
-                ("2026 旅行记录", 3_186_000_000, "done", 1.0, "dir", 6),
-                ("视频成片 4K", 2_420_000_000, "run", 0.48, "dir", 8),
-                ("照片原图", 1_204_000_000, "run", 0.31, "dir", 120),
-                ("夏日海边 延时摄影.mp4", 842_000_000, "run", 0.72, "file", 1),
-                ("行程与预算.pdf", 4_500_000, "run", 0.15, "file", 1),
-                ("文件清单.txt", 12_000, "run", 0.88, "file", 1),
-                ("修图预设包", 92_000_000, "skipsel", 0.0, "dir", 24),
-                ("拍摄说明.pdf", 52_000_000, "skipsel", 0.0, "file", 1),
+            app._set_phase("ready")
+
+            def de(path, size, is_dir=False):
+                return {"path": path, "name": path.rsplit("/", 1)[-1],
+                        "size": size, "is_dir": is_dir,
+                        "fid": "f_" + path, "tok": "t_" + path}
+
+            ent = [
+                de("2026 旅行记录", 0, True),
+                de("2026 旅行记录/视频成片 4K", 0, True),
+                de("2026 旅行记录/视频成片 4K/01 清晨出发.mp4", 620_000_000),
+                de("2026 旅行记录/视频成片 4K/02 沿海公路.mp4", 780_000_000),
+                de("2026 旅行记录/照片原图", 0, True),
+                de("2026 旅行记录/照片原图/DSC_0141.jpg", 3_100_000),
+                de("2026 旅行记录/照片原图/DSC_0142.jpg", 3_600_000),
+                de("2026 旅行记录/照片原图/DSC_0155.jpg", 2_900_000),
+                de("2026 旅行记录/夏日海边 延时摄影.mp4", 803_000_000),
+                de("2026 旅行记录/行程与预算.pdf", 4_300_000),
+                de("2026 旅行记录/文件清单.txt", 12_000),
+                de("修图预设包", 0, True),
             ]
-            app.tasks = [{"name": n, "size": s, "status": st, "prog": pr,
-                          "kind": k, "count": c, "files": [{}] * c}
-                         for n, s, st, pr, k, c in demo]
-            app.selected = {0, 1, 2, 3, 4, 5}
+            ent += [de(f"修图预设包/preset_{i:02d}.xmp", 1_000_000) for i in range(1, 25)]
+            ent.append(de("拍摄说明.pdf", 52_000_000))
+
+            app.files = [e for e in ent if not e["is_dir"]]
+            app._init_tasks(build_tree(ent))
+            app.expanded = {"2026 旅行记录"}
+            app._flatten_rows()
+
+            # 勾上「2026 旅行记录」整棵树，另外两项不勾
+            top = app.tree[0]
+            app.selected = {f["path"] for f in top["files"]}
+
+            want = {
+                "2026 旅行记录": ("done", 1.0),
+                "2026 旅行记录/视频成片 4K": ("run", 0.48),
+                "2026 旅行记录/照片原图": ("run", 0.31),
+                "2026 旅行记录/夏日海边 延时摄影.mp4": ("run", 0.72),
+                "2026 旅行记录/行程与预算.pdf": ("run", 0.15),
+                "2026 旅行记录/文件清单.txt": ("run", 0.88),
+                "修图预设包": ("skipsel", 0.0),
+                "拍摄说明.pdf": ("skipsel", 0.0),
+            }
+            for p, (st, pr) in want.items():
+                app.node_state[p] = [st, pr]
+            app._flatten_rows()
+
             app.out_dir = r"D:\Downloads\夸克分享"
             app._render_path()
-            app._draw_tasks()
-            app._update_count()
             app.set_bar(0.452)
             app.set_file("1/6  2026 旅行记录/  +5 个同时下载")
             app.set_stat("45%  ·  1.6GB/3.5GB  ·  11.4MB/s  ·  剩 2分51秒  ·  并发 6", C_TEXT)
