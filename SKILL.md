@@ -56,7 +56,7 @@ python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx?pwd=1234" -a
 
 ## API 链路参考
 
-详细的接口地址、参数、请求头、坑点与回退通道见 `references/api_notes.md`。实现原理与改造方向见 `README.md`。
+实现原理与改造方向见 `README.md`。
 
 ### 三步核心（速查）
 
@@ -79,6 +79,3 @@ python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx?pwd=1234" -a
 
 ### scripts/
 - `quark_dl.py` — 单文件、自包含下载器。既是 CLI 也可作为库 import（`QuarkShare` 类）。包含链接解析、stoken 获取、递归列树、H5 直链解析、视频预览回退、流式下载、断点续传、大小校验、重试、去重复制。无需修改即可直接运行。
-
-### references/
-- `api_notes.md` — 接口细节、请求头要求、视频回退通道与最佳实践。
