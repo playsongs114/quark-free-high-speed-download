@@ -100,18 +100,14 @@ for f in files:
 | 2. 列目录 | GET | `https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail` | `pwd_id`, `stoken`, `pdir_fid`, `share_fid_token`, `_page`, `_size` |
 | 3. 取直链 | GET | `https://drive.quark.cn/1/clouddrive/share/sharepage/rich_text/preview` | `fid`, `fid_token`, `fr=h5`, `pr=ucpro`, `pwd_id`, `stoken` |
 
-完整接口细节见 [`references/api_notes.md`](references/api_notes.md)。
-
 ## 目录结构
 
 ```
 quark-h5-downloader/
 ├── SKILL.md                  # 技能定义（AI 读取）
 ├── README.md                 # 本文件
-├── scripts/
-│   └── quark_dl.py           # 核心下载器（单文件，全部逻辑）
-└── references/
-    └── api_notes.md          # API 接口细节与最佳实践
+└── scripts/
+    └── quark_dl.py           # 核心下载器（单文件，全部逻辑）
 ```
 
 ## License
