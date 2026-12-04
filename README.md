@@ -33,7 +33,7 @@
 
 下载地址：**[Releases 页取 PLAYSONGS.exe](https://github.com/playsongs114/quark-free-high-speed-download/releases/latest)**
 
-单文件 `19.4 MB`（`19,384,310` 字节），Python 解释器、Tk 运行时、TLS 库、CA 证书、字体全部封在 exe 内部，解压即跑。不依赖 Python、不依赖 VC++ 运行库、不依赖 .NET、不写注册表，U 盘拷到任何一台 Windows 10/11 x64 都能双击打开，删掉 exe 就是彻底卸载。
+单文件 `14.8 MB`（`15,514,345` 字节），Python 解释器、Tk 运行时、TLS 库、CA 证书、字体全部封在 exe 内部，解压即跑。不依赖 Python、不依赖 VC++ 运行库、不依赖 .NET、不写注册表，U 盘拷到任何一台 Windows 10/11 x64 都能双击打开，删掉 exe 就是彻底卸载。
 
 ### 四步下完一个分享
 
