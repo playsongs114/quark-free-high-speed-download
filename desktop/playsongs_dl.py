@@ -496,6 +496,11 @@ class App:
         self.spx_target = 0.0
         self._anim = None
         self._sb_drag = None
+        self._drawn = (0, -1)          # 当前已画出的行区间 [first, last)
+        # 进度刷新节流：回调只记账，UI 统一由 _pump 以 20fps 刷新
+        self._dirty = set()
+        self._dirty_lock = threading.Lock()
+        self._pump_scheduled = False
 
         root.title("PLAYSONGS")
         root.configure(bg=C_BG)
@@ -905,6 +910,12 @@ class App:
         self.task_off = int(self.spx // P(self.ROW_H))
         self.list_cv.yview_moveto(self.spx / content)
         self._draw_scrollbar()
+        # 动画途中新行进入视野 → 立即补画，否则滚动时出现空白（显示不全的根因）
+        if self.tasks:
+            first_need = int(self.spx // P(self.ROW_H))
+            last_need = min(first_need + self.VISIBLE + 1, len(self.tasks))
+            if not (self._drawn[0] <= first_need and last_need <= self._drawn[1]):
+                self._draw_tasks()
 
     def _ensure_visible(self, i):
         """下载推进到第 i 行，视口软跟随，不做硬跳。"""
@@ -1085,6 +1096,7 @@ class App:
             self._kill_anim()
             self.spx = self.spx_target = 0.0
             self.task_off = 0
+            self._drawn = (0, -1)
             return
         self.canvas.itemconfig(self.empty_id, state="hidden")
 
@@ -1146,14 +1158,18 @@ class App:
             label = (t["name"] + "/") if is_dir else t["name"]
             if is_dir:
                 name_col = {"run": C_WHITE, "done": "#C9C9C9"}.get(st, name_col)
-            label_fit = self._fitf_tail(self.f_11, label, P(340) - depth * P(17))
+            # 名称区最宽到状态列（P(640) 右对齐、最多 150px）之前，深层缩进不再挤成负宽
+            name_max = max(min(P(340) - depth * P(17), P(480) - nx), P(80))
+            label_fit = self._fitf_tail(self.f_11, label, name_max)
             cv.create_text(nx + P(2), cy, text=label_fit,
                            fill=name_col, font=self.f_11, anchor="w")
 
             suffix = f"{t['count']} 个文件" if is_dir else human_size(t["size"])
             sx = nx + P(2) + self.f_11.measure(label_fit) + P(9)
-            cv.create_text(sx, cy, text=f"· {suffix}", fill="#464646",
-                           font=self.f_10, anchor="w")
+            suffix_fit = self._fitf(self.f_10, f"· {suffix}", max(P(480) - sx, P(1)))
+            if suffix_fit != "·":
+                cv.create_text(sx, cy, text=suffix_fit, fill="#464646",
+                               font=self.f_10, anchor="w")
 
             txt, col = self._status_text(t, i)
             st_id = cv.create_text(P(640), cy, text=self._fitf(self.f_10, txt, P(150)),
@@ -1169,6 +1185,7 @@ class App:
 
             self.task_rows[i] = {"status": st_id, "line": line_id}
 
+        self._drawn = (first, last)
         self._apply_view()
 
     def _status_text(self, t, row=None):
@@ -1591,14 +1608,31 @@ class App:
             f"{human_size(t.speed)}/s  ·  剩 {fmt_eta(t.eta)}{extra}", C_TEXT)
 
     def _on_prog(self, row, delta):
+        """下载线程进度回调：只记账不画 UI，刷新统一交给 _pump（20fps）。"""
         t = self.tk_prog
         t.add_bytes(row, delta)
         rec = t.progress.get(row)
-        if rec and row in self.task_rows:
+        if rec and row < len(self.tasks):
             size = rec[1] or 1
             self.tasks[row]["prog"] = min(rec[0] / size, 1.0)
-            self._refresh_task(row)
+        with self._dirty_lock:
+            self._dirty.add(row)
+        if not self._pump_scheduled:
+            self._pump_scheduled = True
+            self.root.after(50, self._pump)
+
+    def _pump(self):
+        """统一 UI 刷新：16 路并发的高频回调在这里收敛成每秒 20 帧。"""
+        self._pump_scheduled = False
+        if self.phase != "busy":
+            return
         self._render()
+        with self._dirty_lock:
+            rows = list(self._dirty)
+            self._dirty.clear()
+        for i in rows:
+            if i in self.task_rows:
+                self._refresh_task(i)
 
     def _finish_ok(self, ok, size, out_root):
         self.last_out = out_root
