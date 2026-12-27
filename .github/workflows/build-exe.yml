@@ -36,21 +36,46 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install build deps
-        run: pip install --upgrade pillow pyinstaller requests
-      - name: Build single-file exe
+        shell: pwsh
+        run: |
+          pip install --upgrade pyinstaller requests
+          pip install tkinterdnd2
+          if ($LASTEXITCODE -ne 0) { Write-Host "tkinterdnd2 install failed, drag-drop will degrade" }
+          exit 0
+      - name: Build single-file exe (slim)
         working-directory: desktop
-        run: >
-          python -m PyInstaller --noconfirm --clean --onefile --noconsole
-          --name PLAYSONGS
-          --icon app.ico
-          --add-data "IAmMusic.ttf;."
-          --paths "..\scripts"
-          --hidden-import quark_dl
-          --hidden-import download_engine
-          --hidden-import requests
-          --hidden-import urllib3
-          --hidden-import charset_normalizer
-          playsongs_dl.py
+        shell: pwsh
+        run: |
+          $dnd = @()
+          python -c "import tkinterdnd2" 2>$null
+          if ($LASTEXITCODE -eq 0) { $dnd = @("--collect-all", "tkinterdnd2") }
+          python -m PyInstaller --noconfirm --clean --onefile --noconsole `
+            --name PLAYSONGS `
+            --icon app.ico `
+            --strip --noupx `
+            --add-data "IAmMusic.ttf;." `
+            --paths "..\scripts" `
+            --hidden-import quark_dl `
+            --hidden-import download_engine `
+            --hidden-import requests `
+            --hidden-import urllib3 `
+            --hidden-import charset_normalizer `
+            --exclude-module PIL `
+            --exclude-module unittest `
+            --exclude-module test `
+            --exclude-module pydoc `
+            --exclude-module lib2to3 `
+            --exclude-module idlelib `
+            --exclude-module tkinter.test `
+            --exclude-module tkinter.tix `
+            --exclude-module turtle `
+            --exclude-module turtledemo `
+            --exclude-module ensurepip `
+            --exclude-module venv `
+            --exclude-module antigravity `
+            @dnd `
+            playsongs_dl.py
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
       - name: Smoke check exe exists
         shell: pwsh
         run: |
@@ -83,6 +108,21 @@ jobs:
             git commit -m "build: 更新 PLAYSONGS.exe 为最新版 [skip ci]"
             git push
           }
+      - name: Publish latest Release (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: PLAYSONGS 最新版
+          make_latest: true
+          body: |
+            夸克网盘高速下载器最新版，下载 PLAYSONGS.exe 打开即用，不用登录。
+
+            - 多连接分片下载，线程数可自己调、不设上限
+            - 边解析边下载，大分享不用等解析完
+            - 慢连接自动换、掉速自动补连接
+            - 拖拽/粘贴夸克链接自动识别，下载完成有提醒
+          files: desktop/dist/PLAYSONGS.exe
       - name: Publish to Release (tags only)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
