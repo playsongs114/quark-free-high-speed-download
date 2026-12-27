@@ -42,6 +42,9 @@ python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx" -f "SK" -dry
 
 # 6. 带提取码的分享
 python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx?pwd=1234" -a
+
+# 7. 指定下载连接数（任意正整数，不设上限，默认 128）
+python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx" -a -t 2048
 ```
 
 ## Workflow
@@ -72,10 +75,12 @@ python scripts/quark_dl.py "https://pan.quark.cn/s/xxxxxx?pwd=1234" -a
 - **share_fid_token**：子目录带上父目录返回的 `share_fid_token` 即可列出内容，根目录传空。
 - **请求头**：H5 预览带 `Referer: https://vt.quark.cn/`、`Origin: https://vt.quark.cn`、`x-clouddrive-st: null`，稳定签发直链。
 - **下载直链**：用**独立干净会话**下载 CDN 直链，只带 `User-Agent`，速度更快更稳定。
+- **多连接分片**：`scripts/download_engine.py` 把单文件切块多连接并行拉（动态分块、续传位图、单块重试），`-t/--threads` 调连接数（任意值不设上限）；多文件时预算均分、取直链并行。
 - **直链时效**：`auth_key` / `token` 有效期约 6 小时，脚本"取链即下"，大文件始终用最新直链。
 - **UA**：统一用标准桌面 Chrome UA（`Chrome/120.0.0.0`）。
 
 ## Resources
 
 ### scripts/
-- `quark_dl.py` — 单文件、自包含下载器。既是 CLI 也可作为库 import（`QuarkShare` 类）。包含链接解析、stoken 获取、递归列树、H5 直链解析、视频预览回退、流式下载、断点续传、大小校验、重试、去重复制。无需修改即可直接运行。
+- `quark_dl.py` — CLI + 库（`QuarkShare` 类）：链接解析、stoken、并行递归列树、H5 直链解析（并行取链+缓存）、视频预览回退、去重复制。
+- `download_engine.py` — 多连接分片下载引擎：动态分块、断点续传位图、单块退避重试、Range 不支持时回退单流；线程数任意正整数。
