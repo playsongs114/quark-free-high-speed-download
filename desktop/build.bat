@@ -12,10 +12,8 @@ echo.
 echo [1/3] 安装依赖...
 python -m pip install --quiet --upgrade pyinstaller requests
 if errorlevel 1 goto fail
-rem 拖拽支持（可选）：装不上不中断构建，GUI 会静默降级
-python -m pip install --quiet tkinterdnd2 || echo [警告] tkinterdnd2 安装失败，拖拽功能将降级
-set DND_ARGS=
-python -c "import tkinterdnd2" 2>nul && set DND_ARGS=--collect-all tkinterdnd2
+rem 注意：不要把 tkinterdnd2 打进 exe（实测冻结后窗口起不来）；
+rem exe 用粘贴/剪贴板识别，源码版 pip install tkinterdnd2 后可拖拽。
 
 echo [2/3] 清理旧产物...
 if exist build rmdir /s /q build
@@ -53,7 +51,6 @@ python -m PyInstaller --noconfirm --clean --onefile --noconsole ^
   --exclude-module ensurepip ^
   --exclude-module venv ^
   --exclude-module antigravity ^
-  %DND_ARGS% ^
   playsongs_dl.py
 if errorlevel 1 goto fail
 
