@@ -36,8 +36,8 @@ for _cand in (os.path.join(_HERE, "..", "scripts"), _HERE):
 
 try:
     from download_engine import (
-        DEFAULT_THREADS, THREAD_PRESETS, download_file, parse_threads,
-        split_budget,
+        DEFAULT_THREADS, THREAD_PRESETS, download_file, parse_setting,
+        parse_threads, schedule, split_budget,
     )
 except Exception:                                    # 单文件发布兜底
     DEFAULT_THREADS = 128
@@ -52,10 +52,20 @@ except Exception:                                    # 单文件发布兜底
             n = 0
         return n if n > 0 else default
 
+    def parse_setting(value, default, lo=0, hi=None):
+        try:
+            n = int(str(value).strip().replace(",", ""))
+        except (TypeError, ValueError):
+            return default
+        return min(hi, max(lo, n)) if hi is not None else max(lo, n)
+
     def split_budget(total, files):
         total = parse_threads(total)
         parallel = max(1, min(max(1, files), total))
         return parallel, max(1, total // parallel)
+
+    def schedule(total, sizes, parallel_files=0):
+        return split_budget(total, len(sizes))
 
 
 # ---------------------------------------------------------------- 路径与常量
@@ -176,17 +186,6 @@ def register_font(path: str) -> bool:
 
 # ---------------------------------------------------------------- 下载核心
 
-def _make_session():
-    import requests
-    s = requests.Session()
-    s.headers.update({
-        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
-        "Accept": "*/*",
-    })
-    return s
-
-
 def safe_name(name: str) -> str:
     for ch in '<>:"/\\|?*':
         name = name.replace(ch, "_")
@@ -217,72 +216,17 @@ def fmt_eta(sec: float) -> str:
 def stream_download(url: str, dest: str, expect_size: int,
                     on_progress=None, should_stop=None,
                     max_retry: int = 6, timeout=(15, 60),
-                    threads: int = DEFAULT_THREADS) -> bool:
-    """多连接分片下载（download_engine）：动态分块防拖尾、断点续传位图、
-    单块退避重试、大小校验；不支持 Range 时自动回退单流。"""
-    if download_file is not None:
-        return download_file(
-            url, dest, expect_size=expect_size, threads=threads,
-            on_progress=on_progress, should_stop=should_stop,
-            max_retry=max_retry, timeout=timeout)
-    return _stream_download_single(url, dest, expect_size, on_progress,
-                                   should_stop, max_retry, timeout)
-
-
-def _stream_download_single(url, dest, expect_size, on_progress=None,
-                            should_stop=None, max_retry=4, timeout=(20, 60)):
-    """无引擎时的单流兜底：断点续传 + 大小校验 + 自动重试。"""
-    os.makedirs(os.path.dirname(os.path.abspath(dest)) or ".", exist_ok=True)
-    part = dest + ".part"
-    sess = _make_session()
-    for attempt in range(1, max_retry + 1):
-        if should_stop and should_stop():
-            return False
-        start, mode = 0, "wb"
-        if os.path.exists(part):
-            have = os.path.getsize(part)
-            if expect_size and have >= expect_size:
-                os.replace(part, dest)
-                return True
-            start, mode = have, "ab"
-        headers = {"Range": f"bytes={start}-"} if start > 0 else {}
-        try:
-            r = sess.get(url, headers=headers, stream=True, timeout=timeout)
-            if r.status_code == 416:
-                r.close()
-                start, mode = 0, "wb"
-                r = sess.get(url, stream=True, timeout=timeout)
-            if r.status_code not in (200, 206):
-                r.close()
-                raise IOError(f"HTTP {r.status_code}")
-            done, last_cb = start, 0.0
-            with open(part, mode) as f:
-                for chunk in r.iter_content(1024 * 1024):
-                    if should_stop and should_stop():
-                        r.close()
-                        return False
-                    if not chunk:
-                        continue
-                    f.write(chunk)
-                    done += len(chunk)
-                    if on_progress and time.time() - last_cb >= 0.05:
-                        last_cb = time.time()
-                        on_progress(done)
-            r.close()
-            got = os.path.getsize(part)
-            if expect_size and got != expect_size:
-                try:
-                    os.remove(part)
-                except OSError:
-                    pass
-                continue
-            if on_progress:
-                on_progress(got)
-            os.replace(part, dest)
-            return True
-        except Exception:
-            time.sleep(0.8 * attempt)
-    return False
+                    threads: int = DEFAULT_THREADS, chunk_size: int = 0,
+                    refresh_url=None) -> bool:
+    """多连接分片下载（download_engine）：动态分块、尾部窃取、并发爬坡、
+    断点续传、直链过期自动刷新；不支持 Range 时自动回退单流。"""
+    if download_file is None:
+        return False
+    return download_file(
+        url, dest, expect_size=expect_size, threads=threads,
+        on_progress=on_progress, should_stop=should_stop,
+        max_retry=max_retry, timeout=timeout, chunk_size=chunk_size,
+        refresh_url=refresh_url)
 
 
 # ---------------------------------------------------------------- 目录聚合
@@ -481,11 +425,11 @@ class Tracker:
 # ---------------------------------------------------------------- 主界面
 
 class App:
-    W, H = 760, 692
+    W, H = 760, 724
 
     # 任务框几何。列表跑在独立子画布里，超出边界自动裁掉，滚动才能真按像素平滑
-    BOX_TOP, BOX_BOT = 354, 678
-    LIST_X, LIST_TOP = 52, 392
+    BOX_TOP, BOX_BOT = 386, 710
+    LIST_X, LIST_TOP = 52, 424
     LIST_W, LIST_H = 652, 256        # 8 行 × 32
     ROW_H = 32
     VISIBLE = 8
@@ -515,6 +459,10 @@ class App:
         cfg = load_cfg()
         self.out_dir = cfg.get("out_dir") or OUT_DIR
         self.threads = parse_threads(cfg.get("threads", DEFAULT_THREADS))
+        # 下载设置（UI 可自定义、持久化、下一次下载立即生效；0=自动）
+        self.parallel_files = parse_setting(cfg.get("parallel_files", 0), 0, 0)
+        self.chunk_mb = parse_setting(cfg.get("chunk_mb", 0), 0, 0, 64)
+        self.retry = parse_setting(cfg.get("retry", 6), 6, 1, 50)
 
         self.tasks = []
         self.task_off = 0
@@ -662,16 +610,40 @@ class App:
         self.thread_entry.bind("<FocusOut>", lambda ev: self._on_thread_entry())
         self._sync_thread_widgets()
 
+        # 下载设置行：同时文件数 / 分块大小 / 重试次数（0=自动，持久化）
+        self.setting_entries = {}
+        x = 40
+        for key, label, hint in (("parallel_files", "同时文件", "0=自动"),
+                                 ("chunk_mb", "分块MB", "0=自动"),
+                                 ("retry", "重试", "次")):
+            c.create_text(P(x), P(354), text=label, fill="#454545",
+                          font=self.f_10, anchor="w")
+            entry = tk.Entry(
+                c, bd=0, highlightthickness=0, relief="flat", justify="center",
+                bg=C_FIELD, fg=C_TEXT, insertbackground=C_WHITE,
+                font=("Microsoft YaHei UI", -P(12)))
+            c.create_window(P(x + 62), P(354), window=entry,
+                            width=P(52), height=P(26), anchor="w")
+            entry.insert(0, str(getattr(self, key)))
+            entry.bind("<Return>", lambda ev, k=key: self._on_setting_entry(k))
+            entry.bind("<FocusOut>", lambda ev, k=key: self._on_setting_entry(k))
+            self.setting_entries[key] = entry
+            c.create_text(P(x + 120), P(354), text=hint, fill="#3F3F3F",
+                          font=self.f_10, anchor="w")
+            x += 200
+        c.create_text(P(720), P(354), text="改完下次下载生效", fill="#3F3F3F",
+                      font=self.f_10, anchor="e")
+
         # 任务框
         self.rrect(40, self.BOX_TOP, 720, self.BOX_BOT, 20,
                    fill=C_PANEL, outline=C_EDGE, width=max(P(1), 1))
-        c.create_text(P(62), P(374), text="文件", fill="#7A7A7A",
+        c.create_text(P(62), P(406), text="文件", fill="#7A7A7A",
                       font=self.f_10, anchor="w")
-        self.selall_id = c.create_text(P(614), P(374), text="全选", fill="#5C5C5C",
+        self.selall_id = c.create_text(P(614), P(406), text="全选", fill="#5C5C5C",
                                        font=self.f_10, anchor="w", tags=("selall",))
-        self.task_count_id = c.create_text(P(698), P(374), text="0/0", fill="#3F3F3F",
+        self.task_count_id = c.create_text(P(698), P(406), text="0/0", fill="#3F3F3F",
                                            font=self.f_10, anchor="e")
-        c.create_line(P(58), P(388), P(698), P(388), fill="#161616")
+        c.create_line(P(58), P(420), P(698), P(420), fill="#161616")
 
         # 列表子画布：自带裁剪，滚动是整块平移，不是每行重画
         self.list_cv = tk.Canvas(
@@ -682,7 +654,7 @@ class App:
                         window=self.list_cv, anchor="nw")
 
         self.empty_id = c.create_text(
-            P(380), P(530), text="粘贴分享链接后点击「预览」", fill="#333333",
+            P(380), P(562), text="粘贴分享链接后点击「预览」", fill="#333333",
             font=self.f_10, anchor="center")
 
         # 最小化
@@ -1135,6 +1107,26 @@ class App:
     def _on_thread_entry(self):
         self._set_threads(self.thread_entry.get())
 
+    _SETTING_RANGE = {"parallel_files": (0, 0, None),
+                      "chunk_mb": (0, 0, 64), "retry": (6, 1, 50)}
+
+    def _set_setting(self, key, value, save=True):
+        default, lo, hi = self._SETTING_RANGE[key]
+        n = parse_setting(value, getattr(self, key, default), lo, hi)
+        setattr(self, key, n)
+        entry = getattr(self, "setting_entries", {}).get(key)
+        if entry is not None:
+            entry.delete(0, "end")
+            entry.insert(0, str(n))
+        if save:
+            cfg = load_cfg()
+            cfg[key] = n
+            save_cfg(cfg)
+        return n
+
+    def _on_setting_entry(self, key):
+        self._set_setting(key, self.setting_entries[key].get())
+
     def _pick_dir(self):
         if self.phase == "busy":
             return
@@ -1465,7 +1457,7 @@ class App:
             title = (qs.title or qs.pwd_id or "share").strip()
             self.ui(self.set_stat, f"列出目录 · {title}", C_DIM)
 
-            entries = qs.tree()
+            entries = qs.tree(use_cache=False)  # 预览强制刷新
             roots = build_tree(entries)
             if not roots:
                 self.ui(self.set_stat, "分享内没有可下载的文件", C_ERR)
@@ -1540,9 +1532,10 @@ class App:
             done_map = {}
             map_lock = threading.Lock()
             # 总连接预算：单文件全给它分片，多文件均分（线程数用户可调）
-            jobs_total = sum(len(fs) for _r, _l, fs, _s in picked)
-            parallel_files, per_file_threads = split_budget(
-                self.threads, jobs_total)
+            all_sizes = [int(e["size"] or 0)
+                         for _r, _l, fs, _s in picked for e in fs]
+            parallel_files, per_file_threads = schedule(
+                self.threads, all_sizes, self.parallel_files)
 
             # 每个节点还剩几个文件没跑完
             left = {row: len(fs) for row, _lb, fs, _sz in picked}
@@ -1636,7 +1629,11 @@ class App:
                     direct, dest, size,
                     on_progress=cb,
                     should_stop=lambda: self.stop_flag,
-                    threads=per_file_threads)
+                    threads=per_file_threads,
+                    chunk_size=self.chunk_mb * 1024 * 1024,
+                    max_retry=self.retry,
+                    refresh_url=lambda e=e: qs.clone().get_direct_url(
+                        e["fid"], e["tok"], force=True))
 
                 if ok:
                     with map_lock:
@@ -1645,6 +1642,7 @@ class App:
 
             # 并发调度：同时下载文件数由连接预算决定（见 split_budget）
             jobs = [(row, e) for row, _lb, fs, _sz in picked for e in fs]
+            jobs.sort(key=lambda je: -int(je[1]["size"] or 0))  # 大文件先下
             workers = max(1, min(parallel_files, len(jobs)))
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -1734,7 +1732,23 @@ class App:
 
 # ---------------------------------------------------------------- 入口
 
+def self_test() -> int:
+    """无界面自检：引擎/设置逻辑 + 关键文件齐全，CI 真机冒烟用。"""
+    assert parse_threads("16384") == 16384
+    assert parse_setting("abc", 6, 1, 50) == 6
+    assert parse_setting("999", 0, 0, 64) == 64
+    assert schedule(128, [10 ** 9]) == (1, 128)
+    assert os.path.exists(FONT_FILE), FONT_FILE
+    print("SELF-TEST PASS")
+    return 0
+
+
 def main():
+    if "--version" in sys.argv:
+        print("PLAYSONGS quark-free-high-speed-download")
+        return
+    if "--self-test" in sys.argv:
+        sys.exit(self_test())
     register_font(FONT_FILE)
 
     root = tk.Tk()

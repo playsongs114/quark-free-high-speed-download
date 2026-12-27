@@ -24,7 +24,7 @@ def main():
     print(f"{'连接数':>8} {'耗时s':>8} {'速度MiB/s':>10} {'相对单连接':>10}  校验")
     base = None
     try:
-        for threads in (1, 4, 16, 64, 256):
+        for threads in (1, 4, 16, 32, 128):
             with tempfile.TemporaryDirectory() as d:
                 dest = os.path.join(d, "bench.bin")
                 t0 = time.monotonic()

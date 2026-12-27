@@ -42,7 +42,7 @@ except ImportError:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from download_engine import (  # noqa: E402
-    DEFAULT_THREADS, download_file, parse_threads, split_budget,
+    DEFAULT_THREADS, download_file, parse_setting, parse_threads, schedule,
 )
 
 # ---------------------------------------------------------------- 常量配置
@@ -120,7 +120,7 @@ class QuarkShare:
         self.pwd_id, self.passcode = parse_pwd_id(url_or_id)
         self.verbose = verbose
         self.session = requests.Session()
-        _adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64,
+        _adapter = HTTPAdapter(pool_connections=32, pool_maxsize=128,
                                max_retries=0)
         self.session.mount("http://", _adapter)
         self.session.mount("https://", _adapter)
@@ -140,20 +140,13 @@ class QuarkShare:
             print(*args, flush=True)
 
     def clone(self) -> "QuarkShare":
-        """复制一个共享 stoken 的独立会话，供多线程并行调接口。"""
+        """浅拷贝共享 stoken/会话/直链缓存，供多线程并行调接口。
+
+        会话只读 headers、无 cookie，多线程共用同一连接池，
+        省掉每个目录/文件重新 TLS 握手。
+        """
         other = QuarkShare.__new__(QuarkShare)
-        other.pwd_id, other.passcode = self.pwd_id, self.passcode
-        other.verbose = self.verbose
-        other.session = requests.Session()
-        _adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64,
-                               max_retries=0)
-        other.session.mount("http://", _adapter)
-        other.session.mount("https://", _adapter)
-        other.session.headers.update(self.session.headers)
-        other.stoken, other.author, other.title = \
-            self.stoken, self.author, self.title
-        other._url_cache = self._url_cache
-        other._cache_lock = self._cache_lock
+        other.__dict__.update(self.__dict__)
         return other
 
     # ---- 步骤 1：换取游客 stoken ----
@@ -235,7 +228,7 @@ class QuarkShare:
             else:
                 def fetch(item):
                     return self.clone().list_dir(item[0], item[1])
-                with ThreadPoolExecutor(max_workers=min(32, len(todo))) as pool:
+                with ThreadPoolExecutor(max_workers=min(64, len(todo))) as pool:
                     listings = list(pool.map(fetch, todo))
             frontier = []
             for (fid, tok, prefix), batch in zip(todo, listings):
@@ -253,10 +246,36 @@ class QuarkShare:
                         frontier.append((cfid, ctok, path))
         return out
 
-    def tree(self) -> List[dict]:
-        """从根目录开始遍历整个分享。"""
-        # 根目录 fid 固定为 0，root_token 为空即可
-        return self.walk("0", "")
+    def tree(self, use_cache: bool = True) -> List[dict]:
+        """遍历整个分享；大分享全树解析要几十秒，10 分钟内复用磁盘缓存。
+
+        缓存只存文件清单（path/fid/token/size），stoken 仍每次新换；
+        直链过期有自动刷新兜底。桌面端预览传 use_cache=False 强制刷新。
+        """
+        cache = self._tree_cache_path() if use_cache else None
+        if cache:
+            try:
+                with open(cache, "r", encoding="utf-8") as f:
+                    m = json.load(f)
+                if time.time() - m.get("ts", 0) < 600 and m.get("files"):
+                    self.log(f"[i] 目录缓存命中（{len(m['files'])} 项），跳过全树解析")
+                    return m["files"]
+            except Exception:
+                pass
+        files = self.walk("0", "")
+        if cache:
+            try:
+                os.makedirs(os.path.dirname(cache), exist_ok=True)
+                with open(cache, "w", encoding="utf-8") as f:
+                    json.dump({"ts": time.time(), "files": files}, f)
+            except OSError:
+                pass
+        return files
+
+    def _tree_cache_path(self) -> str:
+        base = os.environ.get("QUARK_DL_CACHE_DIR") or os.path.join(
+            os.path.expanduser("~"), ".cache", "playsongs")
+        return os.path.join(base, f"tree-{self.pwd_id}.json")
 
     # ---- 步骤 3：换取 CDN 下载直链 ----
     def _rich_preview(self, fid: str, fid_token: str) -> Optional[str]:
@@ -317,12 +336,13 @@ class QuarkShare:
                 continue
         return None
 
-    def get_direct_url(self, fid: str, fid_token: str) -> Optional[str]:
+    def get_direct_url(self, fid: str, fid_token: str, force: bool = False) -> Optional[str]:
         self._ensure_stoken()
-        with self._cache_lock:
-            hit = self._url_cache.get(fid)
-        if hit:
-            return hit
+        if not force:
+            with self._cache_lock:
+                hit = self._url_cache.get(fid)
+            if hit:
+                return hit
         url = self._rich_preview(fid, fid_token) or \
             self._video_preview(fid, fid_token)
         if url:
@@ -333,15 +353,18 @@ class QuarkShare:
     # ---- 下载 ----
     def download(self, url: str, dest: str, expect_size: int = 0,
                  resume: bool = True, threads: int = DEFAULT_THREADS,
-                 on_progress=None, should_stop=None) -> bool:
-        """多连接分片下载（download_engine）：动态分块、断点续传位图、
-        单块重试、大小校验；服务端不支持 Range 时自动回退单流。
-        threads 为连接数，任意正整数，不设人为上限。"""
+                 on_progress=None, should_stop=None, fid: str = "",
+                 tok: str = "", chunk_size: int = 0,
+                 max_retry: int = MAX_RETRY + 2) -> bool:
+        """多连接分片下载：动态分块、尾部窃取、断点续传、大小校验；
+        直链过期自动换新续下；不支持 Range 时自动回退单流。
+        threads 任意正整数，不设人为上限；chunk_size 0=自动分块。"""
+        refresh = (lambda: self.clone().get_direct_url(fid, tok, force=True)) if fid else None
         return download_file(
             url, dest, expect_size=expect_size, threads=threads,
             on_progress=on_progress, should_stop=should_stop,
-            resume=resume, max_retry=MAX_RETRY + 2, timeout=TIMEOUT,
-            log=self.log)
+            resume=resume, max_retry=max_retry, timeout=TIMEOUT,
+            log=self.log, chunk_size=chunk_size, refresh_url=refresh)
 
 
 def _iter_video_urls(data: dict):
@@ -376,7 +399,15 @@ def cmd_list(qs: QuarkShare):
 
 def cmd_download(qs: QuarkShare, args):
     qs.get_stoken()
-    files = qs.walk(args.root_fid, args.root_token, args.base.rstrip("/")) if args.base else qs.tree()
+    if args.fid and args.fid_token:
+        # 已知 fid+token 直达，跳过全树解析（大分享省几十秒）
+        files = [{"path": args.name or args.fid[0], "name": args.name or args.fid[0],
+                  "fid": args.fid[0], "tok": args.fid_token,
+                  "size": args.size, "is_dir": False}]
+    elif args.base:
+        files = qs.walk(args.root_fid, args.root_token, args.base.rstrip("/"))
+    else:
+        files = qs.tree(use_cache=not args.no_cache)
     files = [e for e in files if not e["is_dir"]]
 
     if args.filter:
@@ -404,9 +435,7 @@ def cmd_download(qs: QuarkShare, args):
     t0 = time.monotonic()
     last_print = [0.0]
 
-    def progress(_done, delta=[0]):
-        with map_lock:
-            counter["bytes"] += 0  # 占位，实际增量由下方闭包累计
+    def progress():
         now = time.monotonic()
         if now - last_print[0] >= 0.5:
             last_print[0] = now
@@ -447,10 +476,13 @@ def cmd_download(qs: QuarkShare, args):
                 last[0] = got
                 with map_lock:
                     counter["bytes"] += d
-                progress(got)
+                progress()
 
         ok = qs.download(url, dest, e["size"], resume=not args.no_resume,
-                         threads=per_file_threads, on_progress=cb)
+                         threads=per_file_threads, on_progress=cb,
+                         fid=e["fid"], tok=e["tok"],
+                         chunk_size=chunk_mb * 1024 * 1024,
+                         max_retry=retry)
         if ok:
             with map_lock:
                 done_map[e["fid"]] = dest
@@ -459,7 +491,12 @@ def cmd_download(qs: QuarkShare, args):
             print(f"\n    [FAIL] 下载未完成 {rel}")
         return ok
 
-    parallel_files, per_file = split_budget(threads, len(files) or 1)
+    parallel_files = parse_setting(getattr(args, "parallel_files", 0), 0, 0)
+    chunk_mb = parse_setting(getattr(args, "chunk_mb", 0), 0, 0, 64)
+    retry = parse_setting(getattr(args, "retry", MAX_RETRY + 2), MAX_RETRY + 2, 1, 50)
+    files.sort(key=lambda e: -e["size"])      # 大文件先下，尾部不拖
+    parallel_files, per_file = schedule(
+        threads, [e["size"] for e in files], parallel_files)
     print(f"连接预算 {threads}：同时下载 {parallel_files} 个文件，"
           f"每文件 {per_file} 连接")
     with ThreadPoolExecutor(max_workers=parallel_files) as pool:
@@ -494,6 +531,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-l", "--list", action="store_true", help="仅列出文件树")
     p.add_argument("-f", "--filter", help="按文件名关键词下载，多个用逗号分隔")
     p.add_argument("--fid", action="append", default=[], help="按文件 fid 下载，可重复")
+    p.add_argument("--fid-token", default="", help="与 --fid 配合直达下载，跳过全树解析")
+    p.add_argument("--size", type=int, default=0, help="直达下载时文件大小（字节）")
+    p.add_argument("--name", default="", help="直达下载时保存文件名")
+    p.add_argument("--no-cache", action="store_true", help="不用目录树缓存，强制重新解析")
     p.add_argument("-o", "--output", default="./downloads", help="输出目录（默认 ./downloads）")
     p.add_argument("--root-fid", default="0", help="起始目录 fid（默认 0 根目录）")
     p.add_argument("--root-token", default="", help="起始目录 share_fid_token")
@@ -503,6 +544,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-t", "--threads", default=str(DEFAULT_THREADS),
                    help="下载连接数（总预算），任意正整数不设上限，"
                         f"默认 {DEFAULT_THREADS}；如 -t 2048 / -t 8192")
+    p.add_argument("--parallel-files", default="0",
+                   help="同时下载文件数，0=自动（默认）")
+    p.add_argument("--chunk-mb", default="0",
+                   help="分块大小 MiB，0=自动（默认），如 --chunk-mb 4")
+    p.add_argument("--retry", default=str(MAX_RETRY + 2),
+                   help=f"单块重试次数，默认 {MAX_RETRY + 2}")
     p.add_argument("-q", "--quiet", action="store_true", help="静默模式")
     return p
 

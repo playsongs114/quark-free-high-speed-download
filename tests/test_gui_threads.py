@@ -42,6 +42,24 @@ def main():
     assert M.split_budget(8192, 1) == (1, 8192)
     assert M.split_budget(128, 8) == (8, 16)
 
+    # 下载设置：同时文件 / 分块MB / 重试，UI 可调 + 持久化 + 非法输入
+    for key, val in (("parallel_files", "4"), ("chunk_mb", "4"), ("retry", "10")):
+        app.setting_entries[key].delete(0, "end")
+        app.setting_entries[key].insert(0, val)
+        app._on_setting_entry(key)
+        assert getattr(app, key) == int(val), key
+        assert M.load_cfg().get(key) == int(val), key
+    app.setting_entries["chunk_mb"].delete(0, "end")
+    app.setting_entries["chunk_mb"].insert(0, "999")
+    app._on_setting_entry("chunk_mb")
+    assert app.chunk_mb == 64                    # 夹到上限
+    app.setting_entries["retry"].delete(0, "end")
+    app.setting_entries["retry"].insert(0, "abc")
+    app._on_setting_entry("retry")
+    assert app.retry == 10                       # 非法保持原值
+    app._set_setting("parallel_files", "0")      # 0=自动
+    assert app.parallel_files == 0
+
     root.destroy()
     print("GUI THREADS PASS")
 

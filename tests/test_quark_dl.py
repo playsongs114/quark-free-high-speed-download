@@ -66,6 +66,20 @@ def test_walk_parallel_pagination():
     assert names == [f"f{i}.bin" for i in range(120)]
 
 
+
+def test_tree_cache():
+    import tempfile
+    os.environ["QUARK_DL_CACHE_DIR"] = tempfile.mkdtemp()
+    try:
+        qs = FakeShare()
+        first = qs.tree()
+        qs.TREE = {"0": []}              # 接口变了，缓存期内仍命中旧清单
+        assert qs.tree() == first
+        assert qs.tree(use_cache=False) == []
+    finally:
+        os.environ.pop("QUARK_DL_CACHE_DIR", None)
+
+
 if __name__ == "__main__":
     for name, fn in sorted(dict(globals()).items()):
         if name.startswith("test_"):
