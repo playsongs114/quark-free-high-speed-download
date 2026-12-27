@@ -28,14 +28,22 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 try:
     import requests
+    from requests.adapters import HTTPAdapter
 except ImportError:
     sys.exit("缺少依赖：请执行 pip install requests")
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from download_engine import (  # noqa: E402
+    DEFAULT_THREADS, download_file, parse_threads, split_budget,
+)
 
 # ---------------------------------------------------------------- 常量配置
 
@@ -55,7 +63,7 @@ VIDEO_ATTEMPTS = [
 GUEST_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
-CHUNK = 1024 * 1024          # 1 MiB 流式块
+CHUNK = 1024 * 1024          # 1 MiB 流式块（单流回退时使用）
 MAX_RETRY = 4                # 单文件最大重试次数
 TIMEOUT = (20, 60)           # (连接, 读取) 超时
 
@@ -112,6 +120,10 @@ class QuarkShare:
         self.pwd_id, self.passcode = parse_pwd_id(url_or_id)
         self.verbose = verbose
         self.session = requests.Session()
+        _adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64,
+                               max_retries=0)
+        self.session.mount("http://", _adapter)
+        self.session.mount("https://", _adapter)
         self.session.headers.update({
             "User-Agent": GUEST_UA,
             "Referer": "https://pan.quark.cn/",
@@ -120,10 +132,29 @@ class QuarkShare:
         self.stoken: Optional[str] = None
         self.author: str = ""
         self.title: str = ""
+        self._url_cache: Dict[str, str] = {}
+        self._cache_lock = threading.Lock()
 
     def log(self, *args):
         if self.verbose:
             print(*args, flush=True)
+
+    def clone(self) -> "QuarkShare":
+        """复制一个共享 stoken 的独立会话，供多线程并行调接口。"""
+        other = QuarkShare.__new__(QuarkShare)
+        other.pwd_id, other.passcode = self.pwd_id, self.passcode
+        other.verbose = self.verbose
+        other.session = requests.Session()
+        _adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64,
+                               max_retries=0)
+        other.session.mount("http://", _adapter)
+        other.session.mount("https://", _adapter)
+        other.session.headers.update(self.session.headers)
+        other.stoken, other.author, other.title = \
+            self.stoken, self.author, self.title
+        other._url_cache = self._url_cache
+        other._cache_lock = self._cache_lock
+        return other
 
     # ---- 步骤 1：换取游客 stoken ----
     def get_stoken(self) -> str:
@@ -146,65 +177,80 @@ class QuarkShare:
             self.get_stoken()
 
     # ---- 步骤 2：递归列举分享树 ----
+    def _list_page(self, pdir_fid, fid_token, page):
+        params = {
+            "pr": "ucpro", "fr": "pc",
+            "pwd_id": self.pwd_id, "stoken": self.stoken,
+            "pdir_fid": pdir_fid, "force": 0,
+            "_fetch_banner": 0, "_fetch_share": 0, "_fetch_total": 1,
+            "_sort": "file_type:asc,file_name:asc",
+            "share_fid_token": fid_token,
+            "_page": page, "_size": 50,
+        }
+        r = self.session.get(DETAIL_URL, params=params, timeout=TIMEOUT)
+        d = r.json()
+        if d.get("code") != 0:
+            raise RuntimeError(f"列目录失败（code={d.get('code')}）：{d.get('message')}")
+        return d
+
     def list_dir(self, pdir_fid: str, fid_token: str) -> List[dict]:
         self._ensure_stoken()
-        items: List[dict] = []
-        page = 1
-        while True:
-            params = {
-                "pr": "ucpro", "fr": "pc",
-                "pwd_id": self.pwd_id, "stoken": self.stoken,
-                "pdir_fid": pdir_fid, "force": 0,
-                "_fetch_banner": 0, "_fetch_share": 0, "_fetch_total": 1,
-                "_sort": "file_type:asc,file_name:asc",
-                "share_fid_token": fid_token,
-                "_page": page, "_size": 50,
-            }
-            r = self.session.get(DETAIL_URL, params=params, timeout=TIMEOUT)
-            d = r.json()
-            if d.get("code") != 0:
-                raise RuntimeError(f"列目录失败（code={d.get('code')}）：{d.get('message')}")
-            data = d.get("data") or {}
-            batch = data.get("list") or []
-            meta = d.get("metadata") or {}
-            size = meta.get("_size", 50)
-            count = meta.get("_count", len(batch))
-            total = meta.get("_total", len(batch))
-            items.extend(batch)
-            if count < size or page * size >= total:
-                break
-            page += 1
+        first = self._list_page(pdir_fid, fid_token, 1)
+        items = list((first.get("data") or {}).get("list") or [])
+        meta = first.get("metadata") or {}
+        size = meta.get("_size", 50) or 50
+        total = meta.get("_total", len(items)) or len(items)
+        pages = -(-int(total) // int(size))
+        if pages > 1:
+            # 剩余分页并行拉取（每线程独立会话），按页序拼回
+            def fetch(page):
+                return (self.clone()._list_page(pdir_fid, fid_token, page)
+                        .get("data") or {}).get("list") or []
+            with ThreadPoolExecutor(max_workers=min(16, pages - 1)) as pool:
+                for batch in pool.map(fetch, range(2, pages + 1)):
+                    items.extend(batch)
         return items
 
     def walk(self, root_fid: str = "0", root_token: str = "", base: str = "") -> List[dict]:
         """
-        递归遍历，返回扁平文件列表。
-        每项：{path, name, fid, tok, size, is_dir}
+        并行递归遍历（同层目录并发列举），返回扁平文件列表。
+        每项：{path, name, fid, tok, size, is_dir}，同层保持接口返回顺序。
         """
+        self._ensure_stoken()
         out: List[dict] = []
         seen = set()
-
-        def rec(fid, tok, prefix):
-            key = (fid, prefix)
-            if key in seen:
-                return
-            seen.add(key)
-            for f in self.list_dir(fid, tok):
-                name = f.get("file_name", "")
-                is_dir = f.get("file_type") == 0
-                cfid = f.get("fid", "")
-                ctok = f.get("share_fid_token", "") or ""
-                fsize = f.get("size", 0) or 0
-                path = f"{prefix}/{name}" if prefix else name
-                if is_dir:
+        # frontier: [(fid, tok, prefix)]，逐层展开
+        frontier = [(root_fid, root_token, base)]
+        while frontier:
+            todo = []
+            for fid, tok, prefix in frontier:
+                key = (fid, prefix)
+                if key not in seen:
+                    seen.add(key)
+                    todo.append((fid, tok, prefix))
+            if not todo:
+                break
+            if len(todo) == 1:
+                listings = [self.list_dir(todo[0][0], todo[0][1])]
+            else:
+                def fetch(item):
+                    return self.clone().list_dir(item[0], item[1])
+                with ThreadPoolExecutor(max_workers=min(32, len(todo))) as pool:
+                    listings = list(pool.map(fetch, todo))
+            frontier = []
+            for (fid, tok, prefix), batch in zip(todo, listings):
+                for f in batch:
+                    name = f.get("file_name", "")
+                    is_dir = f.get("file_type") == 0
+                    cfid = f.get("fid", "")
+                    ctok = f.get("share_fid_token", "") or ""
+                    path = f"{prefix}/{name}" if prefix else name
                     out.append({"path": path, "name": name, "fid": cfid,
-                                "tok": ctok, "size": 0, "is_dir": True})
-                    rec(cfid, ctok, path)
-                else:
-                    out.append({"path": path, "name": name, "fid": cfid,
-                                "tok": ctok, "size": fsize, "is_dir": False})
-
-        rec(root_fid, root_token, base)
+                                "tok": ctok,
+                                "size": 0 if is_dir else (f.get("size", 0) or 0),
+                                "is_dir": is_dir})
+                    if is_dir:
+                        frontier.append((cfid, ctok, path))
         return out
 
     def tree(self) -> List[dict]:
@@ -273,62 +319,29 @@ class QuarkShare:
 
     def get_direct_url(self, fid: str, fid_token: str) -> Optional[str]:
         self._ensure_stoken()
-        url = self._rich_preview(fid, fid_token)
+        with self._cache_lock:
+            hit = self._url_cache.get(fid)
+        if hit:
+            return hit
+        url = self._rich_preview(fid, fid_token) or \
+            self._video_preview(fid, fid_token)
         if url:
-            return url
-        return self._video_preview(fid, fid_token)
+            with self._cache_lock:
+                self._url_cache[fid] = url
+        return url
 
     # ---- 下载 ----
     def download(self, url: str, dest: str, expect_size: int = 0,
-                 resume: bool = True) -> bool:
-        """流式下载到 dest，支持断点续传、大小校验、失败重试。
-
-        使用独立的干净会话下载 CDN 直链，避免 API 会话的 Cookie / Origin /
-        x-clouddrive-st 等请求头污染导致 CDN 返回 403 / SSL 异常。
-        """
-        os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
-        part = dest + ".part"
-        dl = requests.Session()
-        dl.headers.update({"User-Agent": GUEST_UA, "Accept": "*/*"})
-        for attempt in range(1, MAX_RETRY + 1):
-            start = 0
-            mode = "wb"
-            if resume and os.path.exists(part):
-                have = os.path.getsize(part)
-                if expect_size and have >= expect_size:
-                    os.replace(part, dest)
-                    return True
-                start = have
-                mode = "ab"
-            headers = {"Range": f"bytes={start}-"} if start > 0 else {}
-            try:
-                with dl.get(url, headers=headers, stream=True, timeout=TIMEOUT) as r:
-                    if r.status_code == 416:          # 服务端不支持续传
-                        with dl.get(url, stream=True, timeout=TIMEOUT) as r2:
-                            r2.raise_for_status()
-                            return self._write_stream(r2, part, dest, 0, "wb", expect_size)
-                    r.raise_for_status()
-                    return self._write_stream(r, part, dest, start, mode, expect_size)
-            except Exception as e:
-                self.log(f"    [!] 第 {attempt}/{MAX_RETRY} 次失败：{str(e)[:100]}")
-                time.sleep(1.0 * attempt)
-        return False
-
-    def _write_stream(self, resp, part, dest, start, mode, expect_size) -> bool:
-        with open(part, mode) as f:
-            for chunk in resp.iter_content(CHUNK):
-                if chunk:
-                    f.write(chunk)
-        got = os.path.getsize(part)
-        if expect_size and got != expect_size:
-            self.log(f"    [!] 大小不符 {got}/{expect_size}，清理重下")
-            try:
-                os.remove(part)
-            except OSError:
-                pass
-            return False
-        os.replace(part, dest)
-        return True
+                 resume: bool = True, threads: int = DEFAULT_THREADS,
+                 on_progress=None, should_stop=None) -> bool:
+        """多连接分片下载（download_engine）：动态分块、断点续传位图、
+        单块重试、大小校验；服务端不支持 Range 时自动回退单流。
+        threads 为连接数，任意正整数，不设人为上限。"""
+        return download_file(
+            url, dest, expect_size=expect_size, threads=threads,
+            on_progress=on_progress, should_stop=should_stop,
+            resume=resume, max_retry=MAX_RETRY + 2, timeout=TIMEOUT,
+            log=self.log)
 
 
 def _iter_video_urls(data: dict):
@@ -380,43 +393,82 @@ def cmd_download(qs: QuarkShare, args):
         print("\n[dry-run] 未实际下载。")
         return
 
-    # 去重：相同 fid 或 相同(size+文件名) 只下一次，其余复制
+    # 并发调度：总连接预算 threads 分给同时下载的文件，
+    # 单文件时全部预算用于它的多连接分片下载。
+    threads = parse_threads(getattr(args, "threads", DEFAULT_THREADS))
     out_root = os.path.abspath(args.output)
     done_map: Dict[str, str] = {}
-    ok = fail = 0
-    for i, e in enumerate(files, 1):
+    map_lock = threading.Lock()
+    counter = {"ok": 0, "fail": 0, "bytes": 0}
+    total_bytes = sum(e["size"] for e in files)
+    t0 = time.monotonic()
+    last_print = [0.0]
+
+    def progress(_done, delta=[0]):
+        with map_lock:
+            counter["bytes"] += 0  # 占位，实际增量由下方闭包累计
+        now = time.monotonic()
+        if now - last_print[0] >= 0.5:
+            last_print[0] = now
+            got = counter["bytes"]
+            spd = got / max(now - t0, 0.001)
+            pct = got * 100 // total_bytes if total_bytes else 100
+            print(f"\r    {pct}% {human_size(got)}/{human_size(total_bytes)}"
+                  f" {human_size(spd)}/s   ", end="", flush=True)
+
+    def one(e, per_file_threads):
         rel = e["path"]
-        dest = os.path.join(out_root, *[safe_name(p) for p in rel.split("/")])
-        print(f"\n[{i}/{len(files)}] {rel}")
-        # 已存在且大小一致
+        dest = os.path.join(out_root, *[safe_name(x) for x in rel.split("/")])
         if os.path.exists(dest) and os.path.getsize(dest) == e["size"]:
-            print("    [skip] 已存在")
-            done_map[e["fid"]] = dest
-            ok += 1
-            continue
-        # 复用已下载的同 size 文件
-        dup = _find_dup(done_map, e, dest)
+            with map_lock:
+                done_map[e["fid"]] = dest
+                counter["bytes"] += e["size"]
+            return True
+        with map_lock:
+            snapshot = dict(done_map)
+        dup = _find_dup(snapshot, e, dest)
         if dup:
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             shutil.copyfile(dup, dest)
-            print(f"    [copy] 复用 {os.path.basename(dup)}")
-            done_map[e["fid"]] = dest
-            ok += 1
-            continue
-        url = qs.get_direct_url(e["fid"], e["tok"])
+            with map_lock:
+                done_map[e["fid"]] = dest
+                counter["bytes"] += e["size"]
+            return True
+        # 每线程独立会话并行取直链（不再串行排队）
+        url = qs.clone().get_direct_url(e["fid"], e["tok"])
         if not url:
-            print("    [FAIL] 无法获取下载直链")
-            fail += 1
-            continue
-        if qs.download(url, dest, e["size"], resume=not args.no_resume):
-            print(f"    [OK] {human_size(e['size'])} -> {dest}")
-            done_map[e["fid"]] = dest
-            ok += 1
-        else:
-            print("    [FAIL] 下载未完成")
-            fail += 1
+            print(f"\n    [FAIL] 无法获取直链 {rel}")
+            return False
+        last = [0]
 
-    print(f"\n结果：成功 {ok}，失败 {fail}，输出目录 {out_root}")
+        def cb(got):
+            d = got - last[0]
+            if d > 0:
+                last[0] = got
+                with map_lock:
+                    counter["bytes"] += d
+                progress(got)
+
+        ok = qs.download(url, dest, e["size"], resume=not args.no_resume,
+                         threads=per_file_threads, on_progress=cb)
+        if ok:
+            with map_lock:
+                done_map[e["fid"]] = dest
+            print(f"\n    [OK] {rel} ({human_size(e['size'])})")
+        else:
+            print(f"\n    [FAIL] 下载未完成 {rel}")
+        return ok
+
+    parallel_files, per_file = split_budget(threads, len(files) or 1)
+    print(f"连接预算 {threads}：同时下载 {parallel_files} 个文件，"
+          f"每文件 {per_file} 连接")
+    with ThreadPoolExecutor(max_workers=parallel_files) as pool:
+        for ok in pool.map(lambda e: one(e, per_file), files):
+            counter["ok" if ok else "fail"] += 1
+    dt = time.monotonic() - t0
+    print(f"\n结果：成功 {counter['ok']}，失败 {counter['fail']}，"
+          f"用时 {dt:.1f}s，平均 {human_size(total_bytes / max(dt, 0.001))}/s，"
+          f"输出目录 {out_root}")
 
 
 def _find_dup(done_map: Dict[str, str], entry: dict, dest: str) -> Optional[str]:
@@ -448,6 +500,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--base", default="", help="输出路径前缀（相对输出目录）")
     p.add_argument("-dry", "--dry", action="store_true", help="试运行，不实际下载")
     p.add_argument("--no-resume", action="store_true", help="禁用断点续传")
+    p.add_argument("-t", "--threads", default=str(DEFAULT_THREADS),
+                   help="下载连接数（总预算），任意正整数不设上限，"
+                        f"默认 {DEFAULT_THREADS}；如 -t 2048 / -t 8192")
     p.add_argument("-q", "--quiet", action="store_true", help="静默模式")
     return p
 
