@@ -80,6 +80,66 @@ def test_tree_cache():
         os.environ.pop("QUARK_DL_CACHE_DIR", None)
 
 
+class SlowShare(FakeShare):
+    """子目录列举故意慢 1.2s，验证边解析边下载的时序。"""
+
+    def __init__(self):
+        super().__init__()
+        import time as _t
+        self._t = _t
+        self.download_starts = []       # [(basename, t)]
+        self.walk_done_at = None
+
+    def get_stoken(self):
+        return self.stoken
+
+    def _list_page(self, pdir_fid, fid_token, page):
+        if pdir_fid == "A" and page == 1:
+            self._t.sleep(1.2)          # 大分享深层目录解析慢的模拟
+        return super()._list_page(pdir_fid, fid_token, page)
+
+    def tree(self, use_cache=True, on_entry=None):
+        files = super().tree(use_cache=False, on_entry=on_entry)
+        self.walk_done_at = self._t.monotonic()
+        return files
+
+    def get_direct_url(self, fid, tok, force=False):
+        return "http://127.0.0.1/" + fid
+
+    def download(self, url, dest, expect_size=0, **kw):
+        self.download_starts.append(
+            (os.path.basename(dest), self._t.monotonic()))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as f:
+            f.write(b"x" * expect_size)
+        return True
+
+
+def test_streaming_download_starts_before_walk_done():
+    import tempfile
+    for extra, streaming in (([], True), (["--no-stream"], False)):
+        qs = SlowShare()
+        with tempfile.TemporaryDirectory() as d:
+            args = Q.build_parser().parse_args(
+                ["https://pan.quark.cn/s/x", "-a", "-o", d, "--no-cache"]
+                + extra)
+            Q.cmd_download(qs, args)
+            assert len(qs.download_starts) == 121, len(qs.download_starts)
+            first = min(t for _n, t in qs.download_starts)
+            if streaming:
+                # 根目录文件在子目录解析完之前就已开下
+                assert first < qs.walk_done_at - 0.5, \
+                    (first, qs.walk_done_at)
+            else:
+                assert first >= qs.walk_done_at - 0.05
+    # walk 的 on_entry 增量顺序：根层先报，深层后报
+    qs = FakeShare()
+    seen = []
+    qs.walk(on_entry=lambda e: seen.append(e["path"]))
+    assert seen.index("root.txt") < seen.index("dirA/f0.bin")
+    assert len(seen) == 122
+
+
 if __name__ == "__main__":
     for name, fn in sorted(dict(globals()).items()):
         if name.startswith("test_"):
