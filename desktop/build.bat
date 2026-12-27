@@ -25,6 +25,7 @@ python -m PyInstaller --noconfirm --clean --onefile --noconsole ^
   --add-data "IAmMusic.ttf;." ^
   --paths "..\scripts" ^
   --hidden-import quark_dl ^
+  --hidden-import download_engine ^
   --hidden-import requests ^
   --hidden-import urllib3 ^
   --hidden-import charset_normalizer ^
