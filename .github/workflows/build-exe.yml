@@ -80,19 +80,17 @@ jobs:
           if (-not $p.WaitForExit(60000)) { Stop-Process -Id $p.Id -Force; throw "self-test timed out after 60s" }
           if ($p.ExitCode -ne 0) { throw "self-test failed: $($p.ExitCode)" }
           Write-Host "self-test: OK"
+          # GUI 真启动验证：--selftest 让窗口建好后 1.2s 自动关闭；
+          # 无边框窗口 MainWindowHandle 读不到，故用退出码判定。
+          $p = Start-Process desktop/dist/PLAYSONGS.exe -ArgumentList "--selftest" -PassThru
+          if (-not $p.WaitForExit(60000)) { Stop-Process -Id $p.Id -Force; throw "GUI startup timed out after 60s (window/mainloop hang)" }
+          if ($p.ExitCode -ne 0) { throw "GUI startup failed: $($p.ExitCode)" }
+          Write-Host "GUI startup: OK"
           $p = Start-Process desktop/dist/PLAYSONGS.exe -PassThru
-          $ok = $false
-          foreach ($i in 1..20) {
-            Start-Sleep -Seconds 1
-            $p.Refresh()
-            if ($p.HasExited) { throw "exe exited early with code $($p.ExitCode)" }
-            if ($p.MainWindowHandle -ne 0) { $ok = $true; break }
-          }
-          if (-not $ok) { Stop-Process -Id $p.Id -Force; throw "exe window did not appear within 20s" }
-          Start-Sleep -Seconds 3
+          Start-Sleep -Seconds 8
           if ($p.HasExited) { throw "exe exited early with code $($p.ExitCode)" }
           Stop-Process -Id $p.Id -Force
-          Write-Host "exe launched with window and stayed alive: OK"
+          Write-Host "exe launched and stayed alive: OK"
       - uses: actions/upload-artifact@v4
         with:
           name: PLAYSONGS-exe
