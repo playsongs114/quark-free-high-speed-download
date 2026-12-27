@@ -27,10 +27,20 @@ from tkinter import font as tkfont
 
 # 拖拽支持（可选）：装不上/不可用时静默降级，GUI 照常启动，
 # 粘贴与剪贴板识别不受影响。打包时 build.bat 会带上它。
-try:
-    from tkinterdnd2 import DND_FILES, DND_TEXT, TkinterDnD
-except Exception:
-    DND_FILES = DND_TEXT = TkinterDnD = None
+# 延迟导入：只在真正开 GUI 时加载，--self-test/--version 不碰它
+# （冻结 exe 里拖拽库导入曾挂住启动，延迟导入可隔离）。
+DND_FILES = DND_TEXT = TkinterDnD = None
+
+
+def _load_dnd():
+    global DND_FILES, DND_TEXT, TkinterDnD
+    if TkinterDnD is not None:
+        return
+    try:
+        from tkinterdnd2 import DND_FILES as _f, DND_TEXT as _t, TkinterDnD as _k
+        DND_FILES, DND_TEXT, TkinterDnD = _f, _t, _k
+    except Exception:
+        DND_FILES = DND_TEXT = TkinterDnD = None
 
 # ---------------------------------------------------------------- 模块搜索路径
 # 本仓库里，核心下载器位于 scripts/quark_dl.py；单独发布时可与本文件同目录。
@@ -2057,6 +2067,7 @@ def main():
     if "--self-test" in sys.argv:
         sys.exit(self_test())
     register_font(FONT_FILE)
+    _load_dnd()
 
     root = None
     if TkinterDnD is not None:
