@@ -28,11 +28,11 @@ rem   PIL          只有 --shot 截图演示用，运行时不用（排除省�
 rem   unittest/test/pydoc/lib2to3/idlelib/tkinter.test/tkinter.tix
 rem                测试与开发工具，运行时不用
 rem   turtle/turtledemo/ensurepip/venv/antigravity  同上
-rem 不用 UPX（--noupx）：避免杀软误报。--strip 去符号表。
+rem 不用 UPX（--noupx）：避免杀软误报。
 python -m PyInstaller --noconfirm --clean --onefile --noconsole ^
   --name PLAYSONGS ^
   --icon app.ico ^
-  --strip --noupx ^
+  --noupx ^
   --add-data "IAmMusic.ttf;." ^
   --paths "..\scripts" ^
   --hidden-import quark_dl ^
