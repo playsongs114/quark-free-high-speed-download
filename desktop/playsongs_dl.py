@@ -14,6 +14,7 @@ https://github.com/playsongs114/quark-free-high-speed-download
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -23,6 +24,13 @@ import threading
 
 import tkinter as tk
 from tkinter import font as tkfont
+
+# 拖拽支持（可选）：装不上/不可用时静默降级，GUI 照常启动，
+# 粘贴与剪贴板识别不受影响。打包时 build.bat 会带上它。
+try:
+    from tkinterdnd2 import DND_FILES, DND_TEXT, TkinterDnD
+except Exception:
+    DND_FILES = DND_TEXT = TkinterDnD = None
 
 # ---------------------------------------------------------------- 模块搜索路径
 # 本仓库里，核心下载器位于 scripts/quark_dl.py；单独发布时可与本文件同目录。
@@ -185,6 +193,28 @@ def register_font(path: str) -> bool:
 
 
 # ---------------------------------------------------------------- 下载核心
+
+_LINK_RE = re.compile(
+    r"(?:https?://)?pan\.quark\.cn/s/([A-Za-z0-9]+)(?:\?[^\s#]*)?", re.I)
+_PWD_RE = re.compile(r"(?:提取码|密码|pwd)\s*[:：]?\s*([A-Za-z0-9]{4,8})", re.I)
+
+
+def extract_quark_link(text):
+    """从任意文本里提取第一个夸克分享链接（含提取码），没有返回 None。
+
+    支持纯链接、带中文说明、链接+提取码分开写、多个链接取第一个；
+    返回规范化 https://pan.quark.cn/s/<id>[?pwd=<提取码>]。
+    """
+    if not text:
+        return None
+    text = str(text)
+    m = _LINK_RE.search(text)
+    if not m:
+        return None
+    url = f"https://pan.quark.cn/s/{m.group(1)}"
+    pm = re.search(r"[?&]pwd=([A-Za-z0-9]+)", m.group(0)) or _PWD_RE.search(text)
+    return url + (f"?pwd={pm.group(1)}" if pm else "")
+
 
 def safe_name(name: str) -> str:
     for ch in '<>:"/\\|?*':
@@ -463,6 +493,15 @@ class App:
         self.parallel_files = parse_setting(cfg.get("parallel_files", 0), 0, 0)
         self.chunk_mb = parse_setting(cfg.get("chunk_mb", 0), 0, 0, 64)
         self.retry = parse_setting(cfg.get("retry", 6), 6, 1, 50)
+        self.notify = bool(cfg.get("notify", True))   # 完成提醒（声音+弹窗）
+        # 渐进解析：preview_id 防旧解析覆盖新界面；解析中可先勾选下载
+        self._preview_id = 0
+        self._parsing = False
+        self._downloading = False
+        self._pending_entries = None
+        self._last_clip = None          # 上次见过的剪贴板内容，防重复刷屏
+        self._user_edited = False       # 用户手改过链接框时不自动覆盖
+        self.dnd_enabled = False
 
         self.tasks = []
         self.task_off = 0
@@ -630,9 +669,12 @@ class App:
             self.setting_entries[key] = entry
             c.create_text(P(x + 120), P(354), text=hint, fill="#3F3F3F",
                           font=self.f_10, anchor="w")
-            x += 200
-        c.create_text(P(720), P(354), text="改完下次下载生效", fill="#3F3F3F",
-                      font=self.f_10, anchor="e")
+            x += 185
+        # 完成提醒开关（声音+弹窗，持久化，默认开）
+        self.notify_id = c.create_text(P(720), P(354), text="", fill=C_TEXT,
+                                       font=self.f_10, anchor="e",
+                                       tags=("notify",))
+        self._render_notify()
 
         # 任务框
         self.rrect(40, self.BOX_TOP, 720, self.BOX_BOT, 20,
@@ -732,12 +774,25 @@ class App:
         c.tag_bind("chg", "<Leave>", lambda ev: (c.itemconfig(self.chg_id, fill="#5C5C5C"),
                                                  c.configure(cursor="")))
 
+        c.tag_bind("notify", "<ButtonPress-1>", lambda ev: self._toggle_notify())
+        c.tag_bind("notify", "<Enter>", lambda ev: (c.configure(cursor="hand2")))
+        c.tag_bind("notify", "<Leave>", lambda ev: (c.configure(cursor="")))
+
         e.bind("<FocusIn>", self._ph_clear)
         e.bind("<FocusOut>", self._ph_restore)
         e.bind("<Return>", lambda ev: self._on_btn())
-        e.bind("<KeyRelease>", self._on_typing)
+        e.bind("<KeyRelease>", self._on_entry_key)
+        # 粘贴自动识别：任意位置粘贴含夸克链接的文本都填进链接框
+        e.bind("<<Paste>>", self._on_paste)
+        r.bind_all("<<Paste>>", self._on_paste)
+        r.bind("<Control-v>", self._on_paste)
+        r.bind("<Control-V>", self._on_paste)
+        # 窗口获得焦点时剪贴板里有夸克链接就自动填（不覆盖手改内容）
+        r.bind("<FocusIn>", self._on_focus_in)
+        r.after(400, self._check_clipboard)
         r.bind("<Escape>", lambda ev: r.destroy())
         c.bind("<Motion>", self._on_motion)
+        self._setup_dnd()
 
     def _on_motion(self, ev):
         """主画布：在滚动条上给手型。"""
@@ -853,11 +908,19 @@ class App:
         self._draw_tasks()
         self._update_count()
 
+    def _on_entry_key(self, _=None):
+        if not self.ph_on:
+            self._user_edited = True
+        self._on_typing()
+
     def _on_typing(self, _=None):
-        """链接被改动 → 回到待预览态，清空旧列表。"""
+        """链接被改动 → 回到待预览态，清空旧列表，作废进行中的解析。"""
         if self.phase != "ready":
             return
         if self.entry.get().strip() != self.last_url:
+            self._preview_id += 1
+            self._parsing = False
+            self._pending_entries = None
             self.phase = "idle"
             self._set_phase("idle")
             self.files = []
@@ -870,6 +933,162 @@ class App:
             self.task_off = 0
             self._draw_tasks()
             self._update_count()
+
+    # ---------- 链接填入：粘贴 / 剪贴板 / 拖拽 ----------
+    def _fill_link(self, link, hint=None):
+        cur = "" if self.ph_on else self.entry.get().strip()
+        if cur == link:
+            return False
+        self.entry.delete(0, "end")
+        self.entry.insert(0, link)
+        self.entry.configure(fg=C_TEXT)
+        self.ph_on = False
+        self._user_edited = False
+        self._on_typing()               # 换了链接就清掉旧预览
+        if hint:
+            self.set_stat(hint, C_OK)
+        return True
+
+    def _on_paste(self, _ev=None):
+        """粘贴含夸克链接的文本 → 自动提取填入；普通文本照常粘贴。"""
+        focus = self.root.focus_get()
+        if focus in getattr(self, "setting_entries", {}).values() \
+                or focus is getattr(self, "thread_entry", None):
+            return None                 # 设置框粘贴数字，不拦截
+        try:
+            clip = self.root.clipboard_get()
+        except Exception:
+            return None
+        link = extract_quark_link(clip)
+        if not link:
+            return None
+        self._fill_link(link, "已识别夸克链接")
+        return "break"
+
+    def _on_focus_in(self, ev=None):
+        if ev is not None and getattr(ev, "widget", None) is not self.root:
+            return                      # 子控件焦点变化不算窗口获焦
+        self._check_clipboard()
+
+    def _check_clipboard(self):
+        """窗口获焦/启动时：剪贴板有夸克链接且链接框没被手改过就填入。"""
+        if self.phase != "idle":
+            return
+        try:
+            clip = self.root.clipboard_get()
+        except Exception:
+            return
+        if clip == self._last_clip:
+            return                      # 同一份剪贴板只处理一次，不刷屏
+        self._last_clip = clip
+        link = extract_quark_link(clip)
+        if not link:
+            return
+        cur = "" if self.ph_on else self.entry.get().strip()
+        if cur and self._user_edited:
+            return                      # 不覆盖用户正在编辑的内容
+        self._fill_link(link, "已从剪贴板填入夸克链接")
+
+    def _setup_dnd(self):
+        """拖拽链接/文本进窗口（tkinterdnd2 可选，不可用时静默降级）。"""
+        if TkinterDnD is None or not hasattr(self.root, "drop_target_register"):
+            return
+        try:
+            for w in (self.canvas, self.entry):
+                w.drop_target_register(DND_TEXT, DND_FILES)
+                w.dnd_bind("<<Drop>>", self._on_drop)
+            self.dnd_enabled = True
+        except Exception:
+            self.dnd_enabled = False
+
+    def _on_drop(self, ev):
+        data = getattr(ev, "data", "") or ""
+        link = extract_quark_link(data)
+        if not link:
+            # 拖进来的是 .txt/.url 文件：读小文件找链接
+            path = data.strip().strip("{}").split("} {")[0].strip("{}")
+            if path.lower().endswith((".txt", ".url")):
+                try:
+                    if os.path.getsize(path) <= 65536:
+                        with open(path, encoding="utf-8",
+                                  errors="ignore") as f:
+                            link = extract_quark_link(f.read())
+                except OSError:
+                    pass
+        if link:
+            self._fill_link(link, "已识别拖入的夸克链接")
+        return None
+
+    # ---------- 完成提醒 ----------
+    def _render_notify(self):
+        self.canvas.itemconfig(
+            self.notify_id,
+            text=f"完成提醒 {'开' if self.notify else '关'}",
+            fill=C_TEXT if self.notify else "#5C5C5C")
+
+    def _toggle_notify(self):
+        self.notify = not self.notify
+        cfg = load_cfg()
+        cfg["notify"] = self.notify
+        save_cfg(cfg)
+        self._render_notify()
+        self.set_stat(f"完成提醒已{'开启' if self.notify else '关闭'}", C_DIM)
+
+    def _play_notify(self, success=True):
+        """提示音：Windows 系统音，非 Windows 降级 bell，失败静默。"""
+        if not self.notify:
+            return
+        try:
+            if sys.platform == "win32":
+                import winsound
+                winsound.MessageBeep(
+                    winsound.MB_ICONASTERISK if success
+                    else winsound.MB_ICONHAND)
+                return
+        except Exception:
+            pass
+        try:
+            self.root.bell()
+        except Exception:
+            pass
+
+    def _toast(self, title, body, success=True):
+        """右下角小弹窗：6 秒自动关、点击关，不阻塞下载/操作。"""
+        if not self.notify:
+            return None
+        try:
+            old = getattr(self, "_toast_win", None)
+            if old is not None and old.winfo_exists():
+                old.destroy()
+            win = tk.Toplevel(self.root)
+            win.overrideredirect(True)
+            win.configure(bg=C_FIELD_HI)
+            try:
+                win.attributes("-topmost", True)
+            except Exception:
+                pass
+            tk.Label(win, text=title, bg=C_FIELD_HI,
+                     fg=C_OK if success else C_ERR,
+                     font=self.f_13, anchor="w").pack(
+                         fill="x", padx=P(16), pady=(P(12), P(2)))
+            tk.Label(win, text=body, bg=C_FIELD_HI, fg=C_TEXT,
+                     font=self.f_10, anchor="w", justify="left").pack(
+                         fill="x", padx=P(16), pady=(0, P(12)))
+            win.update_idletasks()
+            w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+            x = self.root.winfo_x() + self.root.winfo_width() - w - P(16)
+            y = self.root.winfo_y() + self.root.winfo_height() - h - P(16)
+            win.geometry(f"+{x}+{y}")
+            win.bind("<ButtonPress-1>", lambda _e: win.destroy())
+            win.after(6000, lambda: win.winfo_exists() and win.destroy())
+            self._toast_win = win
+            return win
+        except Exception:
+            return None
+
+    def _notify_done(self, success, title, body):
+        self._play_notify(success)
+        self._toast(title, body, success)
 
     def _drag_move(self, ev):
         if self._sb_drag:
@@ -1412,6 +1631,7 @@ class App:
                 self.set_stat("请先勾选要下载的文件", C_ERR)
                 return
             self.stop_flag = False
+            self._downloading = True
             self.last_out = None
             self.tk_prog = Tracker()
             self.set_bar(0)
@@ -1429,6 +1649,9 @@ class App:
             return
 
         self.stop_flag = False
+        self._preview_id += 1
+        pid = self._preview_id
+        self._pending_entries = None
         self.last_url = url
         self.files = []
         self.qs = None
@@ -1444,43 +1667,107 @@ class App:
         self.set_file("")
         self.set_stat("正在解析分享链接…", C_DIM)
         self._set_phase("busy")
-        threading.Thread(target=self._preview_worker, args=(url,), daemon=True).start()
+        threading.Thread(target=self._preview_worker, args=(url, pid),
+                         daemon=True).start()
 
     # ---------- 下载线程 ----------
-    def _preview_worker(self, url):
-        """阶段一：只解析分享并列出文件，不下任何东西。"""
+    def _preview_worker(self, url, pid=None):
+        """阶段一：边解析边显示目录树，解析中就能勾选并开始下载。
+
+        解析到哪显示到哪（0.3s 节流刷新，保留已勾选/展开状态）；
+        第一批出来按钮就变「下载」。下载开始后解析结果不再覆盖
+        下载界面，解析完成的结果暂存，下载结束后再补上。
+        """
+        if pid is None:
+            pid = self._preview_id
         try:
             from quark_dl import QuarkShare
 
             qs = QuarkShare(url, verbose=False)
             qs.get_stoken()
             title = (qs.title or qs.pwd_id or "share").strip()
-            self.ui(self.set_stat, f"列出目录 · {title}", C_DIM)
-
-            entries = qs.tree(use_cache=False)  # 预览强制刷新
-            roots = build_tree(entries)
-            if not roots:
-                self.ui(self.set_stat, "分享内没有可下载的文件", C_ERR)
-                self.ui(self._set_phase, "idle")
+            if pid != self._preview_id:
                 return
-
-            files = [e for e in entries if not e["is_dir"]]
-            total = sum(int(e["size"] or 0) for e in files)
             self.qs = qs
             self.share_title = title
-            self.files = files
-            self.ui(self._init_tasks, roots)          # 默认一个都不勾
-            self.ui(self.set_stat,
-                    f"{len(roots)} 项 · {len(files)} 个文件 · 共 {human_size(total)} · "
-                    f"点箭头可进子目录",
-                    C_OK)
-            self.ui(self._set_phase, "ready")
+            self._parsing = True
+            self.ui(self.set_stat, f"解析中 · {title}", C_DIM)
+
+            entries, last_ui = [], [0.0]
+
+            def on_entry(e):
+                if self.stop_flag and pid == self._preview_id \
+                        and not self._downloading:
+                    raise RuntimeError("cancelled")
+                entries.append(e)
+                now = time.monotonic()
+                if now - last_ui[0] >= 0.3:
+                    last_ui[0] = now
+                    self.ui(self._apply_partial, list(entries), pid)
+
+            entries = qs.tree(use_cache=False, on_entry=on_entry)
+            self._parsing = False
+            if pid != self._preview_id:
+                return
+            if not build_tree(entries):
+                if not self._downloading:
+                    self.ui(self.set_stat, "分享内没有可下载的文件", C_ERR)
+                    self.ui(self._set_phase, "idle")
+                return
+            if self._downloading:
+                self._pending_entries = entries   # 下载完再补上完整树
+                return
+            self.ui(self._apply_partial, entries, pid, True)
+        except RuntimeError as ex:
+            self._parsing = False
+            if str(ex) == "cancelled" and pid == self._preview_id \
+                    and not self._downloading:
+                self.ui(self.set_stat, "已取消解析", C_DIM)
+                self.ui(self._set_phase, "idle")
+                return
+            if pid == self._preview_id and not self._downloading:
+                self.ui(self.set_stat, f"解析失败：{str(ex)[:44]}", C_ERR)
+                self.ui(self._set_phase, "idle")
         except Exception as ex:
-            self.ui(self.set_stat, f"解析失败：{str(ex)[:44]}", C_ERR)
-            self.ui(self._set_phase, "idle")
+            self._parsing = False
+            if pid == self._preview_id and not self._downloading:
+                self.ui(self.set_stat, f"解析失败：{str(ex)[:44]}", C_ERR)
+                self.ui(self._set_phase, "idle")
+
+    def _apply_partial(self, entries, pid, final=False):
+        """把已解析到的部分刷到界面（保留勾选/展开/节点状态）。"""
+        if pid != self._preview_id or self._downloading:
+            return
+        roots = build_tree(entries)
+        if not roots:
+            return
+        files = [e for e in entries if not e["is_dir"]]
+        total = sum(int(e["size"] or 0) for e in files)
+        self.files = files
+        if self.phase == "busy":
+            self._init_tasks(roots)               # 第一批：默认不勾
+        else:
+            self.tree = roots                     # 后续：保留勾选/展开
+            self._flatten_rows()
+        if final:
+            self.set_stat(
+                f"{len(roots)} 项 · {len(files)} 个文件 · "
+                f"共 {human_size(total)} · 点箭头可进子目录", C_OK)
+        else:
+            self.set_stat(
+                f"解析中…已发现 {len(files)} 个文件 · {human_size(total)}"
+                f" · 可先勾选下载", C_DIM)
+        self._set_phase("ready")
+
+    def _apply_pending(self):
+        """下载期间解析完成的完整树，下载结束后补上。"""
+        entries, self._pending_entries = self._pending_entries, None
+        if entries and self.phase == "ready":
+            self._apply_partial(entries, self._preview_id, True)
 
     def _download_worker(self):
         """阶段二：把勾选的每个节点（目录 / 单文件）展开成文件，全部并发下载。"""
+        dl_t0 = time.monotonic()
         t = self.tk_prog
         qs = self.qs
         sel = set(self.selected)
@@ -1638,6 +1925,8 @@ class App:
                 if ok:
                     with map_lock:
                         done_map[e["fid"]] = dest
+                    if size >= 2 * 1024 ** 3 and len(all_sizes) > 1:
+                        self.ui(self._play_notify, True)   # 大文件完成轻提示
                 node_file_done(row, ok)
 
             # 并发调度：同时下载文件数由连接预算决定（见 split_budget）
@@ -1653,13 +1942,15 @@ class App:
                     except Exception:
                         pass
 
+            dt = time.monotonic() - dl_t0
             if self.stop_flag:
                 self.ui(self.set_stat, f"已取消 · 完成 {t.ok} / 中断 {t.fail}", C_ERR)
                 self.ui(self.set_file, "已停止")
             elif t.fail == 0:
-                self.ui(self._finish_ok, t.ok, t.done_bytes, out_root)
+                self.ui(self._finish_ok, t.ok, t.done_bytes, out_root, dt)
             else:
-                self.ui(self._finish_partial, t.ok, t.fail, out_root)
+                self.ui(self._finish_partial, t.ok, t.fail, out_root,
+                        t.done_bytes, dt)
 
         except Exception as ex:
             self.ui(self.set_file, "")
@@ -1667,8 +1958,10 @@ class App:
             self.ui(self._set_phase, "idle")
             return
         finally:
+            self._downloading = False
             if self.phase == "busy":
                 self.ui(self._set_phase, "ready")
+            self.ui(self._apply_pending)
 
     # ---------- 刷新 ----------
     def _render(self):
@@ -1718,16 +2011,26 @@ class App:
             if i in self.task_rows:
                 self._refresh_task(i)
 
-    def _finish_ok(self, ok, size, out_root):
+    def _finish_ok(self, ok, size, out_root, dt=0):
         self.last_out = out_root
         self.set_bar(1.0)
         self.set_file("")
-        self.set_stat(f"完成 {ok} 项 · {human_size(size)} · 点此打开目录", C_OK)
+        avg = human_size(size / dt) + "/s" if dt > 0 else "--"
+        self.set_stat(f"完成 {ok} 项 · {human_size(size)} · "
+                      f"平均 {avg} · 点此打开目录", C_OK)
+        self._notify_done(
+            True, "下载完成",
+            f"{ok} 项 · {human_size(size)} · 用时 {fmt_eta(dt)} · 平均 {avg}")
 
-    def _finish_partial(self, ok, fail, out_root):
+    def _finish_partial(self, ok, fail, out_root, size=0, dt=0):
         self.last_out = out_root
         self.set_file("")
+        avg = human_size(size / dt) + "/s" if dt > 0 else "--"
         self.set_stat(f"结束 · 完成 {ok} / 未完成 {fail} · 点此打开", C_ERR)
+        self._notify_done(
+            False, "下载结束（有未完成）",
+            f"完成 {ok} / 未完成 {fail} · {human_size(size)} · "
+            f"用时 {fmt_eta(dt)} · 平均 {avg}")
 
 
 # ---------------------------------------------------------------- 入口
@@ -1738,6 +2041,10 @@ def self_test() -> int:
     assert parse_setting("abc", 6, 1, 50) == 6
     assert parse_setting("999", 0, 0, 64) == 64
     assert schedule(128, [10 ** 9]) == (1, 128)
+    assert extract_quark_link(
+        "链接 https://pan.quark.cn/s/abc123 提取码：x9k2") == \
+        "https://pan.quark.cn/s/abc123?pwd=x9k2"
+    assert extract_quark_link("没有链接") is None
     assert os.path.exists(FONT_FILE), FONT_FILE
     print("SELF-TEST PASS")
     return 0
@@ -1751,7 +2058,14 @@ def main():
         sys.exit(self_test())
     register_font(FONT_FILE)
 
-    root = tk.Tk()
+    root = None
+    if TkinterDnD is not None:
+        try:
+            root = TkinterDnD.Tk()
+        except Exception:
+            root = None
+    if root is None:
+        root = tk.Tk()
     try:
         root.tk.call("tk", "scaling", 1.0)
     except Exception:

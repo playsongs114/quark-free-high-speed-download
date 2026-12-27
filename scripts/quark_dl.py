@@ -24,13 +24,15 @@ quark_dl.py — 夸克网盘免登录直链下载器
 """
 
 import argparse
+import itertools
 import json
 import os
+import queue
 import shutil
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
@@ -204,10 +206,15 @@ class QuarkShare:
                     items.extend(batch)
         return items
 
-    def walk(self, root_fid: str = "0", root_token: str = "", base: str = "") -> List[dict]:
+    def walk(self, root_fid: str = "0", root_token: str = "", base: str = "",
+             on_entry=None) -> List[dict]:
         """
         并行递归遍历（同层目录并发列举），返回扁平文件列表。
         每项：{path, name, fid, tok, size, is_dir}，同层保持接口返回顺序。
+
+        on_entry(entry)：每发现一项就立刻回调（边解析边下载/渐进显示用），
+        同层哪个目录先列完就先报哪个；返回值顺序仍确定不变。
+        回调在本线程串行执行，不用加锁。
         """
         self._ensure_stoken()
         out: List[dict] = []
@@ -223,34 +230,49 @@ class QuarkShare:
                     todo.append((fid, tok, prefix))
             if not todo:
                 break
+            per_listing: List[Optional[List[dict]]] = [None] * len(todo)
+
+            def handle(i, batch):
+                prefix = todo[i][2]
+                ents = []
+                for f in batch:
+                    name = f.get("file_name", "")
+                    is_dir = f.get("file_type") == 0
+                    path = f"{prefix}/{name}" if prefix else name
+                    ents.append({"path": path, "name": name,
+                                 "fid": f.get("fid", ""),
+                                 "tok": f.get("share_fid_token", "") or "",
+                                 "size": 0 if is_dir else (f.get("size", 0) or 0),
+                                 "is_dir": is_dir})
+                per_listing[i] = ents
+                if on_entry:
+                    for e in ents:
+                        on_entry(e)
+
             if len(todo) == 1:
-                listings = [self.list_dir(todo[0][0], todo[0][1])]
+                handle(0, self.list_dir(todo[0][0], todo[0][1]))
             else:
                 def fetch(item):
                     return self.clone().list_dir(item[0], item[1])
                 with ThreadPoolExecutor(max_workers=min(64, len(todo))) as pool:
-                    listings = list(pool.map(fetch, todo))
+                    futs = {pool.submit(fetch, item): i
+                            for i, item in enumerate(todo)}
+                    for fut in as_completed(futs):
+                        handle(futs[fut], fut.result())
             frontier = []
-            for (fid, tok, prefix), batch in zip(todo, listings):
-                for f in batch:
-                    name = f.get("file_name", "")
-                    is_dir = f.get("file_type") == 0
-                    cfid = f.get("fid", "")
-                    ctok = f.get("share_fid_token", "") or ""
-                    path = f"{prefix}/{name}" if prefix else name
-                    out.append({"path": path, "name": name, "fid": cfid,
-                                "tok": ctok,
-                                "size": 0 if is_dir else (f.get("size", 0) or 0),
-                                "is_dir": is_dir})
-                    if is_dir:
-                        frontier.append((cfid, ctok, path))
+            for ents in per_listing:
+                for e in ents or []:
+                    out.append(e)
+                    if e["is_dir"]:
+                        frontier.append((e["fid"], e["tok"], e["path"]))
         return out
 
-    def tree(self, use_cache: bool = True) -> List[dict]:
+    def tree(self, use_cache: bool = True, on_entry=None) -> List[dict]:
         """遍历整个分享；大分享全树解析要几十秒，10 分钟内复用磁盘缓存。
 
         缓存只存文件清单（path/fid/token/size），stoken 仍每次新换；
         直链过期有自动刷新兜底。桌面端预览传 use_cache=False 强制刷新。
+        on_entry 同 walk：边解析边回调（缓存命中时一次性全部回调）。
         """
         cache = self._tree_cache_path() if use_cache else None
         if cache:
@@ -259,10 +281,13 @@ class QuarkShare:
                     m = json.load(f)
                 if time.time() - m.get("ts", 0) < 600 and m.get("files"):
                     self.log(f"[i] 目录缓存命中（{len(m['files'])} 项），跳过全树解析")
+                    if on_entry:
+                        for e in m["files"]:
+                            on_entry(e)
                     return m["files"]
             except Exception:
                 pass
-        files = self.walk("0", "")
+        files = self.walk("0", "", on_entry=on_entry)
         if cache:
             try:
                 os.makedirs(os.path.dirname(cache), exist_ok=True)
@@ -355,16 +380,19 @@ class QuarkShare:
                  resume: bool = True, threads: int = DEFAULT_THREADS,
                  on_progress=None, should_stop=None, fid: str = "",
                  tok: str = "", chunk_size: int = 0,
-                 max_retry: int = MAX_RETRY + 2) -> bool:
+                 max_retry: int = MAX_RETRY + 2,
+                 slow_kick: bool = True) -> bool:
         """多连接分片下载：动态分块、尾部窃取、断点续传、大小校验；
-        直链过期自动换新续下；不支持 Range 时自动回退单流。
+        直链过期自动换新续下；不支持 Range 时自动回退单流；
+        慢连接自动换、掉速自动补连接（slow_kick=False 可关前者）。
         threads 任意正整数，不设人为上限；chunk_size 0=自动分块。"""
         refresh = (lambda: self.clone().get_direct_url(fid, tok, force=True)) if fid else None
         return download_file(
             url, dest, expect_size=expect_size, threads=threads,
             on_progress=on_progress, should_stop=should_stop,
             resume=resume, max_retry=max_retry, timeout=TIMEOUT,
-            log=self.log, chunk_size=chunk_size, refresh_url=refresh)
+            log=self.log, chunk_size=chunk_size, refresh_url=refresh,
+            slow_kick=slow_kick)
 
 
 def _iter_video_urls(data: dict):
@@ -398,42 +426,38 @@ def cmd_list(qs: QuarkShare):
 
 
 def cmd_download(qs: QuarkShare, args):
+    """下载流程：默认边解析边下载（--no-stream 回退先解析完再下）。
+
+    流式取舍：文件一发现就进优先队列（大文件优先）开下，大分享省掉
+    整段解析等待；总连接预算按当前同时下载文件数动态均分，首批文件
+    先等 0.4s 收集再定初始并发（小分享/缓存命中时与旧调度完全一致），
+    后续文件多时自动加下载线程（封顶见 run_stream），已在下的文件
+    连接数不变，总连接可能短时略超预算，引擎爬坡会停在跑满的并发。
+    """
     qs.get_stoken()
-    if args.fid and args.fid_token:
-        # 已知 fid+token 直达，跳过全树解析（大分享省几十秒）
-        files = [{"path": args.name or args.fid[0], "name": args.name or args.fid[0],
-                  "fid": args.fid[0], "tok": args.fid_token,
-                  "size": args.size, "is_dir": False}]
-    elif args.base:
-        files = qs.walk(args.root_fid, args.root_token, args.base.rstrip("/"))
-    else:
-        files = qs.tree(use_cache=not args.no_cache)
-    files = [e for e in files if not e["is_dir"]]
-
-    if args.filter:
-        kws = [k.strip() for k in args.filter.split(",") if k.strip()]
-        files = [e for e in files if any(k.lower() in e["path"].lower() for k in kws)]
-    if args.fid:
-        files = [e for e in files if e["fid"] in args.fid]
-
-    print(f"\n选中 {len(files)} 个文件，共 {human_size(sum(e['size'] for e in files))}")
-    for e in files:
-        print(f"  - {e['path']}  ({human_size(e['size'])})")
-
-    if args.dry:
-        print("\n[dry-run] 未实际下载。")
-        return
-
-    # 并发调度：总连接预算 threads 分给同时下载的文件，
-    # 单文件时全部预算用于它的多连接分片下载。
     threads = parse_threads(getattr(args, "threads", DEFAULT_THREADS))
+    parallel_arg = parse_setting(getattr(args, "parallel_files", 0), 0, 0)
+    chunk_mb = parse_setting(getattr(args, "chunk_mb", 0), 0, 0, 64)
+    retry = parse_setting(getattr(args, "retry", MAX_RETRY + 2), MAX_RETRY + 2, 1, 50)
+    slow_kick = not getattr(args, "no_slow_kick", False)
     out_root = os.path.abspath(args.output)
     done_map: Dict[str, str] = {}
     map_lock = threading.Lock()
     counter = {"ok": 0, "fail": 0, "bytes": 0}
-    total_bytes = sum(e["size"] for e in files)
+    total = {"bytes": 0, "files": 0}      # 流式时随发现增长
     t0 = time.monotonic()
     last_print = [0.0]
+
+    kws = [k.strip().lower() for k in (args.filter or "").split(",") if k.strip()]
+
+    def match(e):
+        if e["is_dir"]:
+            return False
+        if kws and not any(k in e["path"].lower() for k in kws):
+            return False
+        if args.fid and e["fid"] not in args.fid:
+            return False
+        return True
 
     def progress():
         now = time.monotonic()
@@ -441,8 +465,8 @@ def cmd_download(qs: QuarkShare, args):
             last_print[0] = now
             got = counter["bytes"]
             spd = got / max(now - t0, 0.001)
-            pct = got * 100 // total_bytes if total_bytes else 100
-            print(f"\r    {pct}% {human_size(got)}/{human_size(total_bytes)}"
+            pct = got * 100 // total["bytes"] if total["bytes"] else 100
+            print(f"\r    {pct}% {human_size(got)}/{human_size(total['bytes'])}"
                   f" {human_size(spd)}/s   ", end="", flush=True)
 
     def one(e, per_file_threads):
@@ -482,7 +506,7 @@ def cmd_download(qs: QuarkShare, args):
                          threads=per_file_threads, on_progress=cb,
                          fid=e["fid"], tok=e["tok"],
                          chunk_size=chunk_mb * 1024 * 1024,
-                         max_retry=retry)
+                         max_retry=retry, slow_kick=slow_kick)
         if ok:
             with map_lock:
                 done_map[e["fid"]] = dest
@@ -491,21 +515,154 @@ def cmd_download(qs: QuarkShare, args):
             print(f"\n    [FAIL] 下载未完成 {rel}")
         return ok
 
-    parallel_files = parse_setting(getattr(args, "parallel_files", 0), 0, 0)
-    chunk_mb = parse_setting(getattr(args, "chunk_mb", 0), 0, 0, 64)
-    retry = parse_setting(getattr(args, "retry", MAX_RETRY + 2), MAX_RETRY + 2, 1, 50)
-    files.sort(key=lambda e: -e["size"])      # 大文件先下，尾部不拖
-    parallel_files, per_file = schedule(
-        threads, [e["size"] for e in files], parallel_files)
-    print(f"连接预算 {threads}：同时下载 {parallel_files} 个文件，"
-          f"每文件 {per_file} 连接")
-    with ThreadPoolExecutor(max_workers=parallel_files) as pool:
-        for ok in pool.map(lambda e: one(e, per_file), files):
-            counter["ok" if ok else "fail"] += 1
-    dt = time.monotonic() - t0
-    print(f"\n结果：成功 {counter['ok']}，失败 {counter['fail']}，"
-          f"用时 {dt:.1f}s，平均 {human_size(total_bytes / max(dt, 0.001))}/s，"
-          f"输出目录 {out_root}")
+    def summary():
+        dt = time.monotonic() - t0
+        print(f"\n结果：成功 {counter['ok']}，失败 {counter['fail']}，"
+              f"用时 {dt:.1f}s，平均 {human_size(total['bytes'] / max(dt, 0.001))}/s，"
+              f"输出目录 {out_root}")
+
+    def run_batch(files):
+        """旧行为：解析完整棵树后按大小调度（--no-stream / -dry / 直达）。"""
+        total["bytes"] = sum(e["size"] for e in files)
+        total["files"] = len(files)
+        print(f"\n选中 {len(files)} 个文件，共 {human_size(total['bytes'])}")
+        for e in files:
+            print(f"  - {e['path']}  ({human_size(e['size'])})")
+        if args.dry:
+            print("\n[dry-run] 未实际下载。")
+            return
+        files.sort(key=lambda e: -e["size"])      # 大文件先下，尾部不拖
+        parallel_files, per_file = schedule(
+            threads, [e["size"] for e in files], parallel_arg)
+        print(f"连接预算 {threads}：同时下载 {parallel_files} 个文件，"
+              f"每文件 {per_file} 连接")
+        with ThreadPoolExecutor(max_workers=parallel_files) as pool:
+            for ok in pool.map(lambda e: one(e, per_file), files):
+                counter["ok" if ok else "fail"] += 1
+        summary()
+
+    def run_stream():
+        """边解析边下载：生产者解析目录树，消费者从优先队列取文件开下。"""
+        pq: "queue.PriorityQueue" = queue.PriorityQueue()
+        seq = itertools.count()
+        discovered: List[dict] = []
+        disc_lock = threading.Lock()
+        producer_done = threading.Event()
+        producer_err: List[Exception] = []
+
+        def on_entry(e):
+            if not match(e):
+                return
+            with disc_lock:
+                discovered.append(e)
+                total["bytes"] += e["size"]
+                total["files"] += 1
+            pq.put((-e["size"], next(seq), e))    # 大文件优先
+
+        def produce():
+            try:
+                if args.base:
+                    qs.walk(args.root_fid, args.root_token,
+                            args.base.rstrip("/"), on_entry=on_entry)
+                else:
+                    qs.tree(use_cache=not args.no_cache, on_entry=on_entry)
+            except Exception as ex:               # noqa: BLE001
+                producer_err.append(ex)
+            finally:
+                producer_done.set()
+
+        print("\n边解析边下载：文件一发现就开下（--no-stream 可关）")
+        producer = threading.Thread(target=produce, daemon=True)
+        producer.start()
+        # 首批收集窗：等第一个文件后最多再等 0.4s/128 个文件，
+        # 据此定初始并发；解析已完成时与旧调度完全一致
+        while not producer_done.is_set() and total["files"] == 0:
+            time.sleep(0.02)
+        grace_end = time.monotonic() + 0.4
+        while not producer_done.is_set() and total["files"] < 128 \
+                and time.monotonic() < grace_end:
+            time.sleep(0.02)
+        with disc_lock:
+            sizes_seen = [e["size"] for e in discovered]
+        parallel_files, _ = schedule(threads, sizes_seen or [0], parallel_arg)
+        # 后续加线程封顶：用户指定照办；全小文件多开吃延迟；否则封顶 32
+        if parallel_arg:
+            cap = parallel_arg
+        elif sizes_seen and max(sizes_seen) < 2 * 1024 * 1024:
+            cap = min(128, threads)
+        else:
+            cap = 32
+        cap = max(cap, parallel_files)
+        print(f"连接预算 {threads}：先同时下载 {parallel_files} 个文件"
+              f"（已发现 {total['files']} 个，解析继续中）"
+              if not producer_done.is_set() else
+              f"连接预算 {threads}：同时下载 {parallel_files} 个文件，"
+              f"共 {total['files']} 个文件 {human_size(total['bytes'])}")
+
+        workers: List[threading.Thread] = []
+        workers_lock = threading.Lock()
+        active = [0]
+
+        def consumer():
+            while True:
+                try:
+                    _neg, _seq, e = pq.get(timeout=0.2)
+                except queue.Empty:
+                    if producer_done.is_set() and pq.empty():
+                        return
+                    continue
+                with workers_lock:
+                    active[0] += 1
+                    wnow = len(workers)
+                # 总连接预算按当前同时下载文件数均分（动态预算）
+                per_file = max(1, threads // max(1, wnow))
+                try:
+                    ok = one(e, per_file)
+                except Exception:                 # noqa: BLE001
+                    ok = False
+                with workers_lock:
+                    active[0] -= 1
+                with map_lock:
+                    counter["ok" if ok else "fail"] += 1
+
+        def spawn_consumers(n):
+            with workers_lock:
+                for _ in range(n):
+                    t = threading.Thread(target=consumer, daemon=True)
+                    t.start()
+                    workers.append(t)
+
+        spawn_consumers(parallel_files)
+        while not producer_done.is_set() or not pq.empty() or active[0]:
+            if pq.qsize() > len(workers) and len(workers) < cap:
+                spawn_consumers(min(cap - len(workers),
+                                    max(1, len(workers))))
+            time.sleep(0.1)
+        producer.join()
+        for t in workers:
+            t.join()
+        if producer_err:
+            if total["files"] == 0:
+                raise producer_err[0]
+            print(f"\n    [FAIL] 目录解析中途出错：{producer_err[0]}")
+            counter["fail"] += 1
+        summary()
+
+    if args.fid and args.fid_token:
+        # 已知 fid+token 直达，跳过全树解析（大分享省几十秒）
+        run_batch([{"path": args.name or args.fid[0],
+                    "name": args.name or args.fid[0],
+                    "fid": args.fid[0], "tok": args.fid_token,
+                    "size": args.size, "is_dir": False}])
+    elif args.dry or getattr(args, "no_stream", False):
+        if args.base:
+            entries = qs.walk(args.root_fid, args.root_token,
+                              args.base.rstrip("/"))
+        else:
+            entries = qs.tree(use_cache=not args.no_cache)
+        run_batch([e for e in entries if match(e)])
+    else:
+        run_stream()
 
 
 def _find_dup(done_map: Dict[str, str], entry: dict, dest: str) -> Optional[str]:
@@ -535,6 +692,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--size", type=int, default=0, help="直达下载时文件大小（字节）")
     p.add_argument("--name", default="", help="直达下载时保存文件名")
     p.add_argument("--no-cache", action="store_true", help="不用目录树缓存，强制重新解析")
+    p.add_argument("--no-stream", action="store_true",
+                   help="关闭边解析边下载，先解析完整棵树再下")
+    p.add_argument("--no-slow-kick", action="store_true",
+                   help="关闭慢连接自动换（掉速补连接不受影响）")
     p.add_argument("-o", "--output", default="./downloads", help="输出目录（默认 ./downloads）")
     p.add_argument("--root-fid", default="0", help="起始目录 fid（默认 0 根目录）")
     p.add_argument("--root-token", default="", help="起始目录 share_fid_token")

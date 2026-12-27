@@ -14,9 +14,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import download_engine as E  # noqa: E402
 from download_engine import (  # noqa: E402
-    DEFAULT_THREADS, download_file, effective_workers, parse_setting,
-    parse_threads, plan_chunks, schedule, split_budget,
+    DEFAULT_THREADS, SegmentedDownloader, download_file, effective_workers,
+    parse_setting, parse_threads, pick_slow_conns, plan_chunks,
+    refill_spawn, schedule, split_budget,
 )
 
 DATA = os.urandom(24 * 1024 * 1024)
@@ -27,6 +29,8 @@ DROP_ONCE = {"keys": set()}     # 每块首次断连 75%，测块内续拉
 EXPIRE = {"n": 0}               # 前几次请求 403，测直链刷新
 RATE_LIMIT = {"n": 0}           # 前几次请求 429，测限流退避
 SERVED = {"n": 0}
+SLOW_CONN = {"on": False, "n": 0}   # 1/4 TCP 连接限速到 1/20，测慢连接自动换
+_SLOW_LOCK = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -36,6 +40,15 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if not hasattr(self, "_rate"):
+            # 每条 TCP 连接首次请求时定速：慢连接模式下 1/4 连接只有 1/20
+            if SLOW_CONN["on"]:
+                with _SLOW_LOCK:
+                    SLOW_CONN["n"] += 1
+                    cid = SLOW_CONN["n"]
+                self._rate = RATE // 20 if cid % 4 == 0 else RATE
+            else:
+                self._rate = RATE
         if RATE_LIMIT["n"] > 0:
             RATE_LIMIT["n"] -= 1
             body = b"slow down"
@@ -83,8 +96,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Accept-Ranges", "bytes")
         self.end_headers()
-        # 按每连接 RATE 限速发送
-        step = 256 * 1024
+        # 按每连接 RATE 限速发送（步长细一点，模拟真实 CDN 平滑限速）
+        step = 64 * 1024
         t0 = time.monotonic()
         sent = 0
         limit = len(body)
@@ -94,12 +107,13 @@ class Handler(BaseHTTPRequestHandler):
                 DROP_ONCE["keys"].add(key)
                 limit = len(body) * 3 // 4
         try:
+            rate = self._rate if SLOW_CONN["on"] else RATE
             while sent < limit:
                 part = body[sent:min(sent + step, limit)]
                 self.wfile.write(part)
                 sent += len(part)
                 SERVED["n"] += len(part)
-                delay = sent / RATE - (time.monotonic() - t0)
+                delay = sent / rate - (time.monotonic() - t0)
                 if delay > 0:
                     time.sleep(delay)
             if limit < len(body):
@@ -283,6 +297,78 @@ def test_resume_after_thread_change():
             assert SERVED["n"] < len(DATA) * 0.9, "旧进度应保留"
     finally:
         srv.shutdown()
+
+
+def test_slow_kick_and_refill_logic():
+    """判慢/补连接纯逻辑：持续慢才踢、连接太少不踢、尾部不补。"""
+    def rec(rate, remaining=2 * 1024 * 1024):
+        return {"rate": rate, "slow_since": 0.0, "kick": False,
+                "remaining": remaining}
+    recs = [rec(100) for _ in range(6)] + [rec(5)]
+    assert pick_slow_conns(recs, now=10.0, window=3.0) == []   # 刚判慢不踢
+    assert pick_slow_conns(recs, now=12.9, window=3.0) == []   # 未满窗口
+    kicked = pick_slow_conns(recs, now=13.1, window=3.0)
+    assert kicked == [recs[-1]] and recs[-1]["kick"]
+    # 恢复正常清零 slow_since
+    recs = [rec(100) for _ in range(6)] + [rec(5)]
+    pick_slow_conns(recs, now=10.0, window=3.0)
+    recs[-1]["rate"] = 90
+    assert pick_slow_conns(recs, now=20.0, window=3.0) == []
+    assert recs[-1]["slow_since"] == 0.0
+    # 连接太少 / 块尾剩余太少：不踢
+    few = [rec(100), rec(5)]
+    assert pick_slow_conns(few, now=100.0, window=0.0) == []
+    tail = [rec(100) for _ in range(6)] + [rec(5, remaining=1000)]
+    pick_slow_conns(tail, now=10.0, window=1.0)
+    assert pick_slow_conns(tail, now=20.0, window=1.0) == []
+
+    size = 100 * 1024 * 1024
+    assert refill_spawn(50, 100, 64, 128, size // 2, size) == 32
+    assert refill_spawn(90, 100, 64, 128, size // 2, size) == 0    # 没掉速
+    assert refill_spawn(50, 100, 128, 128, size // 2, size) == 0   # 已到上限
+    assert refill_spawn(50, 100, 64, 128, 1024, size) == 0         # 尾部不补
+    assert refill_spawn(50, 100, 64, 128, size // 2, size,
+                        throttled=True) == 0                        # 限流期不补
+    assert refill_spawn(50, 100, 120, 128, size // 2, size) == 8   # 不超上限
+
+
+def _reset_session():
+    if E._session is not None:
+        E._session.close()
+        E._session = None
+
+
+def test_slow_conn_auto_kick():
+    """1/4 连接限速 1/20：开自动换应明显快于不开，且文件完整。"""
+    global RATE
+    old_rate = RATE
+    RATE = 2 * 1024 * 1024
+    times, kicks = {}, 0
+    try:
+        for kick in (False, True):
+            SLOW_CONN.update(on=True, n=0)
+            _reset_session()            # 清连接池，慢/快连接重新分配
+            srv, url = serve()
+            try:
+                with tempfile.TemporaryDirectory() as d:
+                    dest = os.path.join(d, "slow.bin")
+                    dl = SegmentedDownloader(url, dest, len(DATA), threads=8,
+                                             slow_kick=kick, slow_window=1.0)
+                    t0 = time.monotonic()
+                    assert dl.run()
+                    times[kick] = time.monotonic() - t0
+                    assert sha(dest) == DATA_SHA
+                    kicks = dl.stats["kicks"]
+            finally:
+                srv.shutdown()
+        print(f"  慢连接自动换：关 {times[False]:.2f}s / 开 {times[True]:.2f}s"
+              f"（踢掉 {kicks} 条慢连接）")
+        assert kicks >= 1, "应踢掉至少一条慢连接"
+        assert times[True] < times[False] * 0.8, "换连接后应明显更快"
+    finally:
+        RATE = old_rate
+        SLOW_CONN.update(on=False, n=0)
+        _reset_session()
 
 
 if __name__ == "__main__":

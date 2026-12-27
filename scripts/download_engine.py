@@ -15,6 +15,9 @@ download_engine.py — 多连接分片下载引擎
     折算保留，不清零。块内失败从已下字节处续拉，不整块重下。
   * 直链过期（401/403）自动调 refresh_url 换新直链续下；
     服务端不支持 Range 或文件太小时回退单流（同样续传/重试）。
+  * 下载中实时监测每条连接吞吐：持续明显慢于其他连接中位数的连接
+    主动断开换新连接（已下字节靠块内续拉补齐，不丢进度）；
+    总速度从峰值明显掉下来且连接数未到用户设定值时自动补连接。
 """
 
 import base64
@@ -115,6 +118,56 @@ def schedule(total_threads, sizes, parallel_files=0):
     return workers, max(1, total // workers)
 
 
+def pick_slow_conns(records, now, ratio=0.25, window=3.0, min_conns=4):
+    """挑出该换掉的慢连接，返回要踢的 record 列表（纯逻辑，可单测）。
+
+    records: [{rate, slow_since, remaining, kick}, ...]，rate 为近期吞吐
+    （None=样本不足）。连接数太少时中位数没意义，不踢；速率持续低于
+    中位数*ratio 满 window 秒才踢（slow_since 记录首次判慢时刻，
+    恢复正常即清零），避免瞬时抖动误杀；块尾剩余太少的不踢，
+    等它自己收尾/被窃取更划算。
+    """
+    rated = [r for r in records if r.get("rate") is not None
+             and not r.get("kick")]
+    if len(rated) < min_conns:
+        for r in rated:
+            r["slow_since"] = 0.0
+        return []
+    rates = sorted(r["rate"] for r in rated)
+    median = rates[len(rates) // 2] if len(rates) % 2 \
+        else (rates[len(rates) // 2 - 1] + rates[len(rates) // 2]) / 2
+    if median <= 0:
+        return []
+    kick = []
+    for r in rated:
+        slow = r["rate"] < median * ratio and r.get("remaining", 0) > 256 * 1024
+        if not slow:
+            r["slow_since"] = 0.0
+        elif not r.get("slow_since"):
+            r["slow_since"] = now
+        elif now - r["slow_since"] >= window:
+            r["kick"] = True
+            kick.append(r)
+    return kick
+
+
+def refill_spawn(speed, peak, spawned, workers, remaining, size,
+                 throttled=False):
+    """掉速补连接决策（纯逻辑，可单测）：返回应新开的连接数，0=不补。
+
+    当前速度掉到峰值 65% 以下、连接数还没到用户设定值、剩余量还
+    足够多（尾部不补，窃取已覆盖）、且不在服务器限流退避期时，
+    一次补 spawned 的一半（至少 8 条），不超 workers。
+    """
+    if throttled or spawned >= workers or peak <= 0:
+        return 0
+    if speed >= peak * 0.65:
+        return 0
+    if remaining < max(4 * 1024 * 1024, size * 0.05):
+        return 0
+    return min(workers - spawned, max(8, spawned // 2))
+
+
 # ---------------------------------------------------------------- 共享会话
 _session = None
 _session_lock = threading.Lock()
@@ -145,6 +198,10 @@ class _RangeUnsupported(Exception):
     pass
 
 
+class _SlowKick(Exception):
+    """监测线程判定这条连接持续太慢，主动断开换新连接续拉。"""
+
+
 def _pwrite_all(fd, buf, offset):
     """os.pwrite 可能只写一部分，循环写完。"""
     view = memoryview(buf)
@@ -158,7 +215,8 @@ class SegmentedDownloader:
     def __init__(self, url, dest, expect_size=0, threads=DEFAULT_THREADS,
                  on_progress=None, should_stop=None, resume=True,
                  max_retry=MAX_CHUNK_RETRY, timeout=(15, 60), log=None,
-                 chunk_size=0, refresh_url=None):
+                 chunk_size=0, refresh_url=None, slow_kick=True,
+                 slow_ratio=0.25, slow_window=3.0):
         self.url = url
         self.dest = dest
         self.part = dest + ".part"
@@ -173,6 +231,13 @@ class SegmentedDownloader:
         self.log = log or (lambda *a: None)
         self.chunk_size = int(chunk_size or 0)
         self.refresh_url = refresh_url
+        # 慢连接自动换：持续低于中位数 slow_ratio 满 slow_window 秒就换
+        self.slow_kick = bool(slow_kick)
+        self.slow_ratio = float(slow_ratio)
+        self.slow_window = float(slow_window)
+        # 运行统计（踢慢连接/掉速补连接/实际开的连接数），供日志与测试
+        self.stats = {"kicks": 0, "refills": 0, "spawned": 0,
+                      "peak_speed": 0.0}
         self._done_bytes = 0
         self._lock = threading.Lock()
         self._last_cb = 0.0
@@ -344,6 +409,7 @@ class SegmentedDownloader:
         state = {"failed": False, "range_bad": False, "throttle_until": 0.0}
         done_lock = threading.Lock()
         active = {}          # idx -> {high: 已计进度字节, t0, steals, last_steal}
+        conns = {}           # 连接监测表：worker id -> 吞吐记录（跨块累计）
         counted = {i: min(chunk_size, size - i * chunk_size) for i in done}
         meta_last = [0.0]
 
@@ -357,8 +423,12 @@ class SegmentedDownloader:
                     meta_last[0] = now
                     self._save_meta(chunk_size, done)
 
-        def fetch(idx, got):
-            """从块内 got 字节处拉到块尾；失败重试只续拉剩余部分。"""
+        def fetch(idx, got, rec):
+            """从块内 got 字节处拉到块尾；失败重试只续拉剩余部分。
+
+            rec 是本 worker 的连接监测记录（跨块累计字节，监测线程
+            据此算近期吞吐判慢；判慢后置 kick，这里断开换新连接）。
+            """
             start = idx * chunk_size
             want = min(chunk_size, size - start)
             attempt = refreshes = 0
@@ -374,6 +444,7 @@ class SegmentedDownloader:
                     time.sleep(min(wait, 5.0))   # 服务器限流中，全局降速
                 url = self.url
                 t0, got0 = time.monotonic(), got
+                rec["remaining"] = want - got
                 try:
                     with shared_session().get(
                             url, stream=True, timeout=self.timeout,
@@ -404,6 +475,8 @@ class SegmentedDownloader:
                         for buf in r.iter_content(IO_CHUNK):
                             if self.should_stop() or state["failed"]:
                                 return False
+                            if rec["kick"]:
+                                raise _SlowKick()
                             if not buf:
                                 continue
                             buf = buf[:want - got]
@@ -415,6 +488,8 @@ class SegmentedDownloader:
                                 counted[idx] = high
                                 if idx in active:
                                     active[idx]["high"] = high
+                                rec["bytes"] += len(buf)
+                                rec["remaining"] = want - got
                             if delta:
                                 self._add(delta)
                             if got >= want:
@@ -427,6 +502,21 @@ class SegmentedDownloader:
                             raise IOError(f"chunk {idx} short {got}/{want}")
                 except _RangeUnsupported:
                     raise
+                except _SlowKick:
+                    # 主动换连接：已下字节保留，立刻用新连接续拉剩余；
+                    # 不算失败重试（只记 0.25 防极端情况下无限换）
+                    with done_lock:
+                        self.stats["kicks"] += 1
+                        kicks = self.stats["kicks"]
+                        # 清判慢状态并重置速率窗口，给新连接重新测速的机会
+                        rec.update(kick=False, slow_since=0.0, rate=None,
+                                   snap_t=time.monotonic(),
+                                   snap_bytes=rec["bytes"])
+                    self.log(f"    [i] 慢连接已换新连接续拉（累计 {kicks} 次）")
+                    attempt += 0.25
+                    if attempt >= self.max_retry + 5:
+                        break
+                    time.sleep(0.05)
                 except Exception as e:          # noqa: BLE001
                     last_err = e
                     if "限流" in str(e):
@@ -445,7 +535,19 @@ class SegmentedDownloader:
                 self.log(f"    [!] 分片 {idx} 多次失败：{str(last_err)[:80]}")
             return False
 
-        def worker():
+        def worker(wid):
+            rec = {"bytes": 0, "rate": None, "slow_since": 0.0,
+                   "kick": False, "remaining": 0,
+                   "snap_t": time.monotonic(), "snap_bytes": 0}
+            with done_lock:
+                conns[wid] = rec
+            try:
+                _worker_loop(rec)
+            finally:
+                with done_lock:
+                    conns.pop(wid, None)
+
+        def _worker_loop(rec):
             while not state["failed"] and not state["range_bad"]:
                 if self.should_stop():
                     return
@@ -459,11 +561,12 @@ class SegmentedDownloader:
                                        "t0": time.monotonic(),
                                        "steals": 0, "last_steal": 0.0}
                     try:
-                        ok = fetch(idx, counted.get(idx, 0))
+                        ok = fetch(idx, counted.get(idx, 0), rec)
                     except _RangeUnsupported:
                         state["range_bad"] = True
                         return
                     finally:
+                        rec["remaining"] = 0
                         with done_lock:
                             active.pop(idx, None)
                     if not ok and not self.should_stop():
@@ -487,10 +590,12 @@ class SegmentedDownloader:
                     flying = bool(active)
                 if steal:
                     try:
-                        fetch(*steal)
+                        fetch(steal[0], steal[1], rec)
                     except _RangeUnsupported:
                         state["range_bad"] = True
                         return
+                    finally:
+                        rec["remaining"] = 0
                 elif flying:
                     time.sleep(0.05)
                 else:
@@ -503,29 +608,59 @@ class SegmentedDownloader:
         def spawn(n):
             nonlocal spawned
             for _ in range(n):
-                t = threading.Thread(target=worker, daemon=True)
+                t = threading.Thread(target=worker, args=(spawned,),
+                                     daemon=True)
+                spawned += 1
                 t.start()
                 threads.append(t)
-            spawned += n
+            self.stats["spawned"] = spawned
 
         spawn(min(workers, 32))
+        # 监测循环（0.25s 一拍，不忙轮询）：启动期负责并发爬坡，
+        # 全程负责判慢连接，爬坡停下后负责掉速补连接
         prev_done, prev_t, prev_speed, plateau = self._done_bytes, time.monotonic(), 0.0, False
+        peak_speed, drop_windows, last_refill = 0.0, 0, 0.0
         while any(t.is_alive() for t in threads):
             time.sleep(0.25)
-            if spawned >= workers or plateau or state["failed"] \
-                    or state["range_bad"] or self.should_stop():
+            if state["failed"] or state["range_bad"] or self.should_stop():
                 continue
             now = time.monotonic()
+            if self.slow_kick:
+                with done_lock:
+                    records = list(conns.values())
+                    for r in records:           # 近期吞吐：0.4s 窗口差分
+                        dt = now - r["snap_t"]
+                        if dt >= 0.4:
+                            r["rate"] = (r["bytes"] - r["snap_bytes"]) / dt
+                            r["snap_t"], r["snap_bytes"] = now, r["bytes"]
+                    pick_slow_conns(records, now, self.slow_ratio,
+                                    self.slow_window)
             if now - prev_t < 0.5:
                 continue
             speed = (self._done_bytes - prev_done) / (now - prev_t)
             prev_done, prev_t = self._done_bytes, now
-            if prev_speed and speed < prev_speed * 1.05 and spawned >= 64:
-                plateau = True                  # 加连接不再提速，停在当前并发
-                self.log(f"    [i] 并发 {spawned} 已跑满，不再加连接")
-            else:
-                spawn(min(workers, spawned * 2) - spawned)
-            prev_speed = max(prev_speed, speed)
+            peak_speed = max(peak_speed, speed)
+            self.stats["peak_speed"] = peak_speed
+            if not plateau and spawned < workers:
+                # 并发爬坡：吞吐还在涨就翻倍，涨不动停在当前并发
+                if prev_speed and speed < prev_speed * 1.05 and spawned >= 64:
+                    plateau = True
+                    self.log(f"    [i] 并发 {spawned} 已跑满，不再加连接")
+                else:
+                    spawn(min(workers, spawned * 2) - spawned)
+                prev_speed = max(prev_speed, speed)
+            elif plateau and spawned < workers:
+                # 掉速补连接：连续两个窗口低于峰值 65% 才补，补完冷却 2s
+                n = refill_spawn(speed, peak_speed, spawned, workers,
+                                 size - self._done_bytes, size,
+                                 throttled=now < state["throttle_until"])
+                drop_windows = drop_windows + 1 if n else 0
+                if n and drop_windows >= 2 and now - last_refill >= 2.0:
+                    spawn(n)
+                    last_refill, drop_windows = now, 0
+                    self.stats["refills"] += 1
+                    self.log(f"    [i] 速度掉到 {speed / 1048576:.1f}MiB/s，"
+                             f"补连接至 {spawned}")
         for t in threads:
             t.join()
         os.close(fd)
@@ -603,13 +738,15 @@ class SegmentedDownloader:
 def download_file(url, dest, expect_size=0, threads=DEFAULT_THREADS,
                   on_progress=None, should_stop=None, resume=True,
                   max_retry=MAX_CHUNK_RETRY, timeout=(15, 60), log=None,
-                  chunk_size=0, refresh_url=None):
+                  chunk_size=0, refresh_url=None, slow_kick=True):
     """便捷入口：多连接分片下载一个文件，返回是否成功。
 
-    chunk_size 字节，0=自动；refresh_url 为直链过期时换新直链的回调。
+    chunk_size 字节，0=自动；refresh_url 为直链过期时换新直链的回调；
+    slow_kick=False 关闭慢连接自动换（掉速补连接不受影响）。
     """
     return SegmentedDownloader(
         url, dest, expect_size=expect_size, threads=threads,
         on_progress=on_progress, should_stop=should_stop, resume=resume,
         max_retry=max_retry, timeout=timeout, log=log,
-        chunk_size=chunk_size, refresh_url=refresh_url).run()
+        chunk_size=chunk_size, refresh_url=refresh_url,
+        slow_kick=slow_kick).run()
