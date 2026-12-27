@@ -53,10 +53,31 @@ jobs:
         run: |
           if (-not (Test-Path desktop/dist/PLAYSONGS.exe)) { throw "exe missing" }
           Get-Item desktop/dist/PLAYSONGS.exe | Select-Object Name, Length
+      - name: Smoke launch exe on Windows
+        shell: pwsh
+        run: |
+          $p = Start-Process desktop/dist/PLAYSONGS.exe -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) { throw "exe exited early with code $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "exe launched and stayed alive: OK"
       - uses: actions/upload-artifact@v4
         with:
           name: PLAYSONGS-exe
           path: desktop/dist/PLAYSONGS.exe
+      - name: Commit exe back to repo root (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          Copy-Item desktop/dist/PLAYSONGS.exe PLAYSONGS.exe -Force
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add PLAYSONGS.exe
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "build: 更新 PLAYSONGS.exe 为最新版 [skip ci]"
+            git push
+          }
       - name: Publish to Release (tags only)
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
