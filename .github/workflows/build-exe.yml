@@ -52,7 +52,7 @@ jobs:
           python -m PyInstaller --noconfirm --clean --onefile --noconsole `
             --name PLAYSONGS `
             --icon app.ico `
-            --strip --noupx `
+            --noupx `
             --add-data "IAmMusic.ttf;." `
             --paths "..\scripts" `
             --hidden-import quark_dl `
@@ -83,14 +83,25 @@ jobs:
           Get-Item desktop/dist/PLAYSONGS.exe | Select-Object Name, Length
       - name: Smoke launch exe on Windows
         shell: pwsh
+        timeout-minutes: 3
         run: |
-          $p = Start-Process desktop/dist/PLAYSONGS.exe -ArgumentList "--self-test" -Wait -PassThru
+          $p = Start-Process desktop/dist/PLAYSONGS.exe -ArgumentList "--self-test" -PassThru
+          if (-not $p.WaitForExit(60000)) { Stop-Process -Id $p.Id -Force; throw "self-test timed out after 60s" }
           if ($p.ExitCode -ne 0) { throw "self-test failed: $($p.ExitCode)" }
+          Write-Host "self-test: OK"
           $p = Start-Process desktop/dist/PLAYSONGS.exe -PassThru
-          Start-Sleep -Seconds 8
+          $ok = $false
+          foreach ($i in 1..20) {
+            Start-Sleep -Seconds 1
+            $p.Refresh()
+            if ($p.HasExited) { throw "exe exited early with code $($p.ExitCode)" }
+            if ($p.MainWindowHandle -ne 0) { $ok = $true; break }
+          }
+          if (-not $ok) { Stop-Process -Id $p.Id -Force; throw "exe window did not appear within 20s" }
+          Start-Sleep -Seconds 3
           if ($p.HasExited) { throw "exe exited early with code $($p.ExitCode)" }
           Stop-Process -Id $p.Id -Force
-          Write-Host "exe launched and stayed alive: OK"
+          Write-Host "exe launched with window and stayed alive: OK"
       - uses: actions/upload-artifact@v4
         with:
           name: PLAYSONGS-exe
