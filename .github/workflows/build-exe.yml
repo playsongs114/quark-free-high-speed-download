@@ -20,7 +20,10 @@ jobs:
           python-version: "3.12"
       - run: pip install requests
       - name: Engine tests (local throttled Range server)
-        run: python tests/test_download_engine.py
+        run: |
+          python tests/test_download_engine.py
+          python tests/test_quark_dl.py
+          python desktop/playsongs_dl.py --self-test
       - name: Syntax check
         run: python -m py_compile scripts/quark_dl.py scripts/download_engine.py desktop/playsongs_dl.py
 
@@ -56,6 +59,8 @@ jobs:
       - name: Smoke launch exe on Windows
         shell: pwsh
         run: |
+          $p = Start-Process desktop/dist/PLAYSONGS.exe -ArgumentList "--self-test" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "self-test failed: $($p.ExitCode)" }
           $p = Start-Process desktop/dist/PLAYSONGS.exe -PassThru
           Start-Sleep -Seconds 8
           if ($p.HasExited) { throw "exe exited early with code $($p.ExitCode)" }
